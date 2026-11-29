@@ -1,0 +1,305 @@
+---
+# SPDX-FileCopyrightText: 2026 NephoSolutions srl
+# SPDX-License-Identifier: Apache-2.0
+#
+# Terraform Checks: the shared static Terraform checks of the NephoSolutions repositories. Plans and applies run in
+# HCP Terraform, not here. Usage, both modes and the interface are in README.md.
+#
+# - Roots mode (the default): one or more root modules, e.g. one root in terraform/ and local modules in
+#   terraform/modules/. A repository with several roots lists them, e.g. roots: '["terraform/a", "terraform/b"]'.
+# - Module mode: one module at the repository root, with examples/ and tests/ inside: roots: '["."]',
+#   tflint_recursive: true, and optionally terraform_versions to validate and test against several versions.
+#
+# Callers pin this workflow by commit SHA, let Dependabot propose updates, and pass only TF_API_TOKEN, never
+# `secrets: inherit`.
+#
+# terraform validate (only that step) gets placeholders for provider arguments that only HCP Terraform sets:
+# GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID and GITHUB_APP_PEM_FILE, which the GitHub provider's empty `app_auth {}`
+# requires (it fails closed in HCP Terraform instead of going anonymous). validate configures no provider and calls no
+# API, and HCP Terraform never sees them. terraform test doesn't get them: the GitHub provider reads these env vars even
+# without `app_auth`, so a test that plans with the real provider would try App auth with them.
+#
+# Enforced here: an explicitly passed root or tflint path must exist, and a root that uses the private registry fails
+# without TF_API_TOKEN. The job name "Terraform Checks" is part of the interface: callers require the check
+# "<calling job's name> / Terraform Checks", e.g. "Terraform / Terraform Checks". Nothing is retried: when a download
+# fails because a service is down (e.g. a 504 from github.com), re-run the failed jobs once the service is back.
+name: Terraform Checks
+
+on:
+  workflow_call:
+    inputs:
+      roots:
+        description: >-
+          JSON list of the root modules to init, validate and test. Explicit, no discovery; may be empty.
+          terraform fmt covers the whole repository either way. A module repository passes '["."]'.
+        type: string
+        default: '["terraform"]'
+      tflint_paths:
+        description: >-
+          JSON list of directories to lint, each with the repository's .tflint.hcl; bash globs (with **) are
+          expanded. Empty: the roots and terraform/modules/* (if it exists). '[]' lints nothing.
+        type: string
+        default: ""
+      tflint_recursive:
+        description: >-
+          Lint each tflint path with tflint --recursive, which covers every module below it (a module repository's
+          modules/ and examples/) in one job.
+        type: boolean
+        default: false
+      terraform_version:
+        description: >-
+          The Terraform version the workspaces run, e.g. 1.17.1. terraform fmt uses it, and so do validate and test
+          unless terraform_versions is set.
+        type: string
+        required: true
+      terraform_versions:
+        description: >-
+          JSON list of Terraform versions to init, validate and test each root with, e.g. '["1.17.1", "1.7.0"]' for a
+          module that supports older versions than the current one. Empty: terraform_version only.
+        type: string
+        default: ""
+      tflint_version:
+        description: >-
+          The TFLint version, e.g. v0.66.0. Pinned, never "latest". Changing it requires tflint_checksums to match.
+        type: string
+        default: v0.66.0
+      tflint_checksums:
+        description: >-
+          Newline-separated SHA-256 checksums that tflint_linux_amd64.zip of tflint_version must match (the release's
+          checksums.txt). The default belongs to the default tflint_version. Empty skips the verification.
+        type: string
+        default: 22be11cadc25cd02401e94c0ccc91aa63467debb8485c2a755d98f4c0a9d1e2e
+    secrets:
+      TF_API_TOKEN:
+        description: >-
+          HCP Terraform team token used as TF_TOKEN_app_terraform_io to fetch private registry modules. Roots that use
+          the private registry fail without it.
+        required: false
+
+permissions: {}
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      roots: ${{ steps.lists.outputs.roots }}
+      tflint_paths: ${{ steps.lists.outputs.tflint_paths }}
+      terraform_versions: ${{ steps.lists.outputs.terraform_versions }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Expand the inputs
+        id: lists
+        env:
+          ROOTS: ${{ inputs.roots }}
+          TFLINT_PATHS: ${{ inputs.tflint_paths }}
+          TERRAFORM_VERSION: ${{ inputs.terraform_version }}
+          TERRAFORM_VERSIONS: ${{ inputs.terraform_versions }}
+        run: |
+          set -euo pipefail
+          shopt -s globstar
+          roots=$(jq -c . <<< "${ROOTS}")
+          for root in $(jq -r '.[]' <<< "${roots}"); do
+            [ -d "${root}" ] || { echo "::error::root ${root} is not a directory"; exit 1; }
+          done
+
+          if [ -n "${TFLINT_PATHS}" ]; then
+            # Explicit paths must exist.
+            tflint_paths=$(
+              for pattern in $(jq -r '.[]' <<< "${TFLINT_PATHS}"); do
+                compgen -G "${pattern}" || { echo "::error::tflint path ${pattern} matches nothing" >&2; exit 1; }
+              done |
+                while read -r path; do if [ -d "${path}" ]; then echo "${path}"; fi; done | jq -R . | jq -cs 'unique'
+            )
+          else
+            # Default: the roots, plus the local modules if there are any.
+            tflint_paths=$(
+              { jq -r '.[]' <<< "${roots}"; compgen -G 'terraform/modules/*' || true; } |
+                while read -r path; do if [ -d "${path}" ]; then echo "${path}"; fi; done | jq -R . | jq -cs 'unique'
+            )
+          fi
+
+          if [ -n "${TERRAFORM_VERSIONS}" ]; then
+            terraform_versions=$(jq -c . <<< "${TERRAFORM_VERSIONS}")
+            if ! jq -e 'type == "array" and length > 0 and all(type == "string")' <<< "${terraform_versions}" > /dev/null; then
+              echo "::error::terraform_versions must be a non-empty JSON list of versions, or unset"
+              exit 1
+            fi
+          else
+            terraform_versions=$(jq -cn --arg version "${TERRAFORM_VERSION}" '[$version]')
+          fi
+
+          {
+            echo "roots=${roots}"
+            echo "tflint_paths=${tflint_paths}"
+            echo "terraform_versions=${terraform_versions}"
+          } >> "${GITHUB_OUTPUT}"
+
+  fmt:
+    name: Terraform fmt
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Check that the Terraform code is formatted
+        run: terraform fmt -check -diff -recursive
+
+  validate:
+    # The version only appears in the name with terraform_versions, so roots mode keeps its job names.
+    name: >-
+      Validate ${{ matrix.root }}${{ inputs.terraform_versions != '' && format(' (Terraform {0})', matrix.terraform_version) || '' }}
+    needs: prepare
+    if: needs.prepare.outputs.roots != '[]'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ${{ fromJSON(needs.prepare.outputs.roots) }}
+        terraform_version: ${{ fromJSON(needs.prepare.outputs.terraform_versions) }}
+    env:
+      ROOT: ${{ matrix.root }}
+      TF_IN_AUTOMATION: "true"
+      TF_TOKEN_app_terraform_io: ${{ secrets.TF_API_TOKEN }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ matrix.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Require TF_API_TOKEN for the private registry
+        working-directory: ${{ matrix.root }}
+        run: |
+          # Only module sources in the private registry need the token; URLs in comments or outputs don't.
+          if grep -rEqs --include='*.tf' 'source[[:space:]]*=[[:space:]]*"app\.terraform\.io/' . &&
+            [ -z "${TF_TOKEN_app_terraform_io}" ]; then
+            echo "::error::${ROOT} uses the private registry; pass the secret TF_API_TOKEN"
+            exit 1
+          fi
+
+      - name: terraform init (without backend)
+        working-directory: ${{ matrix.root }}
+        run: terraform init -backend=false -input=false
+
+      - name: terraform validate
+        working-directory: ${{ matrix.root }}
+        env:
+          # Placeholders, never credentials, for this step only: validate checks that the GitHub provider's
+          # `app_auth {}` arguments exist and configures no provider. Not for terraform test, which may.
+          GITHUB_APP_ID: "0"
+          GITHUB_APP_INSTALLATION_ID: "0"
+          GITHUB_APP_PEM_FILE: placeholder
+        run: terraform validate
+
+      - name: terraform test
+        working-directory: ${{ matrix.root }}
+        run: |
+          if compgen -G '*.tftest.hcl' > /dev/null || compgen -G 'tests/*.tftest.hcl' > /dev/null; then
+            terraform test
+          else
+            echo "No tests in ${ROOT}"
+          fi
+
+  tflint:
+    name: TFLint ${{ matrix.path }}
+    needs: prepare
+    if: needs.prepare.outputs.tflint_paths != '[]'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        path: ${{ fromJSON(needs.prepare.outputs.tflint_paths) }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The plugins (rulesets) and their versions are set in the caller's .tflint.hcl; the cache follows it.
+      - name: Cache the plugins
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.tflint.d/plugins
+          key: tflint-${{ runner.os }}-${{ hashFiles('.tflint.hcl') }}
+
+      # A pinned version and its checksum, never "latest": every run lints with the binary that was reviewed, and a
+      # broken or compromised TFLint release reaches callers only through a release of this workflow.
+      - name: Set up TFLint
+        uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: ${{ inputs.tflint_version }}
+          checksums: ${{ inputs.tflint_checksums }}
+
+      - name: tflint --init
+        env:
+          # https://github.com/terraform-linters/tflint/blob/master/docs/user-guide/plugins.md#avoiding-rate-limiting
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          config=()
+          [ -f .tflint.hcl ] && config=(--config "${GITHUB_WORKSPACE}/.tflint.hcl")
+          tflint --init "${config[@]}"
+
+      - name: tflint
+        env:
+          LINT_PATH: ${{ matrix.path }}
+          RECURSIVE: ${{ inputs.tflint_recursive }}
+        run: |
+          config=()
+          [ -f .tflint.hcl ] && config=(--config "${GITHUB_WORKSPACE}/.tflint.hcl")
+          if [ "${RECURSIVE}" = true ]; then
+            # --recursive lints every directory below the current one that holds .tf files.
+            cd "${LINT_PATH}"
+            tflint --recursive "${config[@]}" -f compact
+          else
+            tflint --chdir "${LINT_PATH}" "${config[@]}" -f compact
+          fi
+
+  # The one required check: it fails unless every job above succeeded or was skipped because it had nothing to do.
+  result:
+    name: Terraform Checks
+    needs: [prepare, fmt, validate, tflint]
+    if: always()
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Fail unless every check succeeded
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        env:
+          PREPARE: ${{ needs.prepare.result }}
+          FMT: ${{ needs.fmt.result }}
+          VALIDATE: ${{ needs.validate.result }}
+          TFLINT: ${{ needs.tflint.result }}
+        run: |
+          echo "::error::prepare: ${PREPARE}, fmt: ${FMT}, validate: ${VALIDATE}, tflint: ${TFLINT}"
+          exit 1

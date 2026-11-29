@@ -1,0 +1,115 @@
+---
+# SPDX-FileCopyrightText: 2026 NephoSolutions srl
+# SPDX-License-Identifier: Apache-2.0
+#
+# Tests terraform-checks.yaml from the pull request under review, on the fixtures in tests/. Runs on every pull
+# request, with no paths filter: a required check that doesn't run blocks the pull request.
+#
+# - Roots: roots mode on tests/root (the hashicorp/random provider from the public registry, a local module, a
+#   terraform test, a cloud block that init -backend=false skips), with tflint paths given as a glob.
+# - Module: module mode on tests/module, validated and tested with two Terraform versions, tflint --recursive.
+# - Invalid: tests/invalid has an error only terraform validate finds. A job that calls a reusable workflow can't
+#   use continue-on-error, so "Invalid / Terraform Checks" fails, as it should, and the run shows a failed job.
+#   "Invalid code fails" then checks through the API that it failed exactly there: init succeeded, validate
+#   failed, fmt succeeded, and Terraform Checks reported the failure. That job is the check that counts.
+#
+# Required checks: "Roots / Terraform Checks", "Module / Terraform Checks" and "Invalid code fails", never
+# "Invalid / Terraform Checks". They are the job names (the called job's after a slash), so rename a job here and in
+# github-organization's manifest together.
+#
+# tests/invalid stays formatted and is a root only of the Invalid job: terraform fmt -recursive of the other jobs
+# covers it too and must pass. Running the workflow from ./ is no release loop: it calls itself, not another shared
+# workflow.
+name: Test
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  roots:
+    name: Roots
+    uses: ./.github/workflows/terraform-checks.yaml
+    permissions:
+      contents: read
+    with:
+      roots: '["tests/root"]'
+      tflint_paths: '["tests/root", "tests/root/modules/*"]'
+      terraform_version: 1.17.2
+
+  module:
+    name: Module
+    uses: ./.github/workflows/terraform-checks.yaml
+    permissions:
+      contents: read
+    with:
+      roots: '["tests/module"]'
+      tflint_recursive: true
+      terraform_version: 1.17.2
+      # The current version, and the oldest one that runs terraform test with mocked providers.
+      terraform_versions: '["1.17.2", "1.7.0"]'
+
+  invalid:
+    name: Invalid
+    uses: ./.github/workflows/terraform-checks.yaml
+    permissions:
+      contents: read
+    with:
+      roots: '["tests/invalid"]'
+      # Only validate is meant to fail; tflint would report the same error.
+      tflint_paths: "[]"
+      terraform_version: 1.17.2
+
+  invalid-fails:
+    name: Invalid code fails
+    needs: invalid
+    if: always()
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      # Reads this run's jobs and steps.
+      actions: read
+    steps:
+      - name: Check that the invalid code failed validate and nothing else
+        env:
+          RESULT: ${{ needs.invalid.result }}
+          GH_TOKEN: ${{ github.token }}
+          # One line per job or step: "<job>: <conclusion>" or "<job> > <step>: <conclusion>".
+          EXPECTED: |
+            Invalid / Prepare: success
+            Invalid / Terraform fmt: success
+            Invalid / Validate tests/invalid > terraform init (without backend): success
+            Invalid / Validate tests/invalid > terraform validate: failure
+            Invalid / Validate tests/invalid: failure
+            Invalid / Terraform Checks: failure
+        run: |
+          set -euo pipefail
+          if [ "${RESULT}" != failure ]; then
+            echo "::error::The Invalid job's result is '${RESULT}'; it must fail on tests/invalid."
+            exit 1
+          fi
+
+          # filter=latest: the latest attempt of each job, so re-running the failed jobs works.
+          actual=$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=latest&per_page=100" \
+            --jq '.jobs[] | select(.name | startswith("Invalid / ")) |
+              (.name + ": " + (.conclusion // "none")),
+              (.name as $job | .steps[] | $job + " > " + .name + ": " + (.conclusion // "none"))')
+          echo "${actual}"
+
+          failed=0
+          while read -r line; do
+            [ -n "${line}" ] || continue
+            if ! grep -Fxq -- "${line}" <<< "${actual}"; then
+              echo "::error::Expected '${line}'."
+              failed=1
+            fi
+          done <<< "${EXPECTED}"
+          exit "${failed}"

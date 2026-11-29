@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 NephoSolutions srl
+# SPDX-License-Identifier: Apache-2.0
+#
+# Left behind by running the checks on tests/ locally.
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.backup
