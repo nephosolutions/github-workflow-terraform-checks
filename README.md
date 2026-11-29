@@ -94,7 +94,7 @@ Dependabot's `github-actions` ecosystem proposes the next release's SHA and rewr
 
 | Job | What it does |
 |-----|--------------|
-| **Prepare** | Checks and expands the inputs: `roots` and `tflint_paths` must each be one JSON list of relative paths in the repository (no leading `/`, no `..`), every root must be a directory, and every explicit tflint path must match at least one directory; `terraform_versions` must be one non-empty JSON list. Paths are normalised (`./terraform/` is `terraform`), repeated versions are dropped, and with `tflint_recursive` a tflint path below another one is dropped. A mistake fails here rather than linting nothing. |
+| **Prepare** | Checks and expands the inputs: `terraform_version` must not be empty, `roots` and `tflint_paths` must each be one JSON list of relative paths in the repository (no leading `/`, no `..`), every root must be a directory, and every explicit tflint path must match at least one directory; `terraform_versions` must be one non-empty JSON list. Paths are normalised (`./terraform/` and `terraform/./` are `terraform`), repeated versions are dropped, and with `tflint_recursive` a tflint path below another one is dropped. A mistake fails here rather than linting nothing. |
 | **Terraform fmt** | `terraform fmt -check -diff -recursive` over the whole repository, with `terraform_version`. |
 | **Validate `<root>`** | Per root, and per Terraform version with `terraform_versions` (then named `Validate <root> (Terraform <version>)`): fails without `TF_API_TOKEN` if the root uses the private registry (best-effort, see below), then `terraform init -backend=false`, `terraform validate` and, if the root has `*.tftest.hcl` or `*.tftest.json` files in it or in `tests/`, `terraform test`. |
 | **TFLint `<path>`** | Per tflint path, in that path: `tflint --init` and `tflint` with the repository's `.tflint.hcl` if there is one, otherwise with the path's own; `--recursive` with `tflint_recursive`. The plugins are cached by the hash of every `.tflint.hcl`. |
@@ -103,9 +103,12 @@ Dependabot's `github-actions` ecosystem proposes the next release's SHA and rewr
 `TF_API_TOKEN` reaches only the token check and `terraform init`, which installs the modules; validate, test and
 the actions don't get it.
 
-The token check is best-effort: it looks for `source = "app.terraform.io/…"` lines in the root's `.tf` files. A private
-source it doesn't see (in a `.tf.json` file, a one-line `module` block or a local module outside the root) still fails
-without the token, at `terraform init`, with the registry's authentication error instead of the check's message.
+The token check is best-effort: it looks for `source = "app.terraform.io/…"` lines in the `.tf` files of the root and
+of every directory below it, local modules there included; for root `.` that is the whole repository, so a private
+source in a directory that isn't a root can ask for the token too. A private source it doesn't see (in a `.tf.json`
+file, a one-line `module` block, a local module outside the root or a `module` block in a `*.tftest.hcl` file) still
+fails without the token, at `terraform init` or `terraform test`, with the registry's authentication error instead of
+the check's message.
 
 `terraform validate` (only that step) gets placeholders for `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID` and
 `GITHUB_APP_PEM_FILE`, which the GitHub provider's empty `app_auth {}` requires; validate configures no provider and
@@ -128,7 +131,10 @@ required input or secret, more permissions) is a major release.
 | Job (shared workflow) | `result`, named `Terraform Checks`: callers require `<calling job name> / Terraform Checks`. The other jobs' names may change in a minor release. |
 | Runner | `ubuntu-26.04` |
 
-TFLint's rulesets and their versions stay in each caller's `.tflint.hcl`; this workflow pins only TFLint itself.
+TFLint's rulesets and their versions stay in each caller's `.tflint.hcl`; this workflow pins only TFLint itself. The
+TFLint job runs no `terraform init`, so TFLint evaluates local module calls only, its default
+(`call_module_type = "local"`). A `.tflint.hcl` with `call_module_type = "all"` or `"module"` fails on calls to
+registry modules, which aren't installed there.
 
 ## Migrating
 

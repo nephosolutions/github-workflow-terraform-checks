@@ -124,9 +124,17 @@ jobs:
             fi
           }
 
-          # One spelling per path: no repeated, trailing or leading ./ slashes, so "terraform/", "./terraform" and
-          # ".//terraform" are all "terraform", and "./" is ".".
-          normalise='def norm: gsub("/+"; "/") | sub("/$"; "") | sub("^(\\./)+"; "") | if . == "" then "." else . end;'
+          # One spelling per path: no repeated slashes, no ./ segments, no trailing slash or /., so "terraform/",
+          # "./terraform", ".//terraform" and "terraform/./" are all "terraform", and "./" is ".".
+          normalise='def norm: gsub("/+"; "/") | gsub("/(\\./)+"; "/") | sub("/\\.$"; "") | sub("/$"; "")
+            | sub("^(\\./)+"; "") | if . == "" then "." else . end;'
+
+          # Required, but an unset variable in the caller passes as an empty string, and setup-terraform would then
+          # pick a version on its own.
+          if [ -z "${TERRAFORM_VERSION//[[:space:]]/}" ]; then
+            echo "::error::terraform_version must not be empty, e.g. 1.17.2"
+            exit 1
+          fi
 
           require_paths roots "${ROOTS}"
           roots=$(jq -c "${normalise}"' map(norm) | unique' <<< "${ROOTS}")
@@ -262,9 +270,11 @@ jobs:
           TF_TOKEN_app_terraform_io: ${{ secrets.TF_API_TOKEN }}
         run: |
           # Only module sources in the private registry need the token; URLs in comments or outputs don't, hence
-          # the anchor: a commented-out source line doesn't count. Best-effort: it reads the root's *.tf files only,
-          # line by line. A private source elsewhere (a .tf.json file, a one-line module block, a local module
-          # outside the root) fails at terraform init instead, with the registry's authentication error.
+          # the anchor: a commented-out source line doesn't count. Best-effort: it reads the *.tf files of the root
+          # and of every directory below it (local modules there included), line by line; for root "." that is the
+          # whole repository. A private source it doesn't see (a .tf.json file, a one-line module block, a local
+          # module outside the root, a module block in a *.tftest.hcl file) fails at terraform init or terraform test
+          # instead, with the registry's authentication error.
           if grep -rEqs --include='*.tf' '^[[:space:]]*source[[:space:]]*=[[:space:]]*"app\.terraform\.io/' . &&
             [ -z "${TF_TOKEN_app_terraform_io}" ]; then
             echo "::error::${ROOT} uses the private registry; pass the secret TF_API_TOKEN"

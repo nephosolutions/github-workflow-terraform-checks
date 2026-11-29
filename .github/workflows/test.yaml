@@ -77,7 +77,8 @@ jobs:
           terraform_wrapper: false
 
       # The scripts take their inputs from env, never from ${{ }} expressions, so they run here as they run in the
-      # workflow. yq is preinstalled on the runner image.
+      # workflow, with the runner's shell options (bash --noprofile --norc -e -o pipefail). yq is preinstalled on the
+      # runner image.
       - name: Read the scripts from the shipped workflow
         id: workflow
         env:
@@ -89,9 +90,12 @@ jobs:
             "${WORKFLOW}" > "${RUNNER_TEMP}/guard.sh"
           yq -e '.jobs.tflint.steps[] | select(.name == "tflint --init") | .run' "${WORKFLOW}" > "${RUNNER_TEMP}/tflint-init.sh"
           yq -e '.jobs.tflint.steps[] | select(.name == "tflint") | .run' "${WORKFLOW}" > "${RUNNER_TEMP}/tflint.sh"
+          # tflint_checksums may hold several lines, hence the delimiter form.
           {
             echo "tflint_version=$(yq -e '.on.workflow_call.inputs.tflint_version.default' "${WORKFLOW}")"
-            echo "tflint_checksums=$(yq -e '.on.workflow_call.inputs.tflint_checksums.default' "${WORKFLOW}")"
+            echo "tflint_checksums<<CHECKSUMS"
+            yq -e '.on.workflow_call.inputs.tflint_checksums.default' "${WORKFLOW}"
+            echo "CHECKSUMS"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Prepare rejects malformed inputs and expands valid ones
@@ -115,7 +119,7 @@ jobs:
             local outputs_file
             outputs_file=$(mktemp)
             log=$(env ROOTS='[]' TFLINT_PATHS= RECURSIVE=false TERRAFORM_VERSION=1.17.2 TERRAFORM_VERSIONS= \
-              GITHUB_OUTPUT="${outputs_file}" "$@" bash "${prepare}" 2>&1)
+              GITHUB_OUTPUT="${outputs_file}" "$@" bash --noprofile --norc -e -o pipefail "${prepare}" 2>&1)
             rc=$?
             outputs=$(cat "${outputs_file}")
           }
@@ -167,10 +171,12 @@ jobs:
           must_fail "tflint path 'tests/none/*' matches no directory" TFLINT_PATHS='["tests/root", "tests/none/*"]'
           must_fail "terraform_versions must be a non-empty JSON list" TERRAFORM_VERSIONS='["1.17.2"'
           must_fail "terraform_versions must be a non-empty JSON list" TERRAFORM_VERSIONS='[]'
+          must_fail "terraform_version must not be empty" TERRAFORM_VERSION=''
           must_fail "terraform_versions must be a non-empty JSON list" TERRAFORM_VERSIONS='[""]'
           must_fail "terraform_versions must be a non-empty JSON list" TERRAFORM_VERSIONS='["1.17.2"] ["1.7.0"]'
 
-          must_output 'roots=["tests/root"]' ROOTS='["tests/root/", "./tests/root", ".//tests//root"]'
+          must_output 'roots=["tests/root"]' ROOTS='["tests/root/", "./tests/root", ".//tests//root", "tests/./root/."]'
+          must_output 'tflint_paths=["tests/root"]' TFLINT_PATHS='["tests/root/.", "tests/root"]'
           must_output 'roots=["."]' ROOTS='["./"]'
           must_output 'tflint_paths=["tests/root"]' ROOTS='["tests/root"]'
           must_output 'tflint_paths=[]' ROOTS='["tests/root"]' TFLINT_PATHS='[]'
@@ -215,7 +221,7 @@ jobs:
           # check <description> <expected exit code> <directory> <token> [<text the output must contain>]
           check() {
             local log rc want="${5:-}"
-            log=$(cd "$3" && ROOT="$3" TF_TOKEN_app_terraform_io="$4" bash "${guard}" 2>&1)
+            log=$(cd "$3" && ROOT="$3" TF_TOKEN_app_terraform_io="$4" bash --noprofile --norc -e -o pipefail "${guard}" 2>&1)
             rc=$?
             if [ "${rc}" -eq "$2" ] && { [ -z "${want}" ] || grep -q -F -- "${want}" <<< "${log}"; }; then
               echo "ok: $1"
@@ -254,8 +260,8 @@ jobs:
           for recursive in false true; do
             export GITHUB_WORKSPACE="${workspace}" LINT_PATH=terraform RECURSIVE="${recursive}"
             export TFLINT_PLUGIN_DIR="${RUNNER_TEMP}/plugins-${recursive}"
-            (bash "${RUNNER_TEMP}/tflint-init.sh")
-            (bash "${RUNNER_TEMP}/tflint.sh")
+            bash --noprofile --norc -e -o pipefail "${RUNNER_TEMP}/tflint-init.sh"
+            bash --noprofile --norc -e -o pipefail "${RUNNER_TEMP}/tflint.sh"
             echo "ok: tflint_recursive ${recursive} lints with terraform/.tflint.hcl"
           done
 
