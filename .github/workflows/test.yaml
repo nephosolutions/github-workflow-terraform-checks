@@ -110,7 +110,7 @@ jobs:
               echo "ok: $* fails with: ${want}"
             else
               echo "::error::Prepare with $* should fail with '${want}', but exited ${rc}."
-              echo "${log}${outputs}" | sed 's/^/  | /'
+              sed 's/^/  | /' <<< "${log}${outputs}"
               failed=1
             fi
           }
@@ -124,7 +124,7 @@ jobs:
               echo "ok: $* gives ${want}"
             else
               echo "::error::Prepare with $* should give '${want}', but exited ${rc}."
-              echo "${log}${outputs}" | sed 's/^/  | /'
+              sed 's/^/  | /' <<< "${log}${outputs}"
               failed=1
             fi
           }
@@ -176,7 +176,7 @@ jobs:
               echo "ok: $1"
             else
               echo "::error::$1: expected exit $2, got ${rc}."
-              echo "${log}" | sed 's/^/  | /'
+              sed 's/^/  | /' <<< "${log}"
               failed=1
             fi
           }
