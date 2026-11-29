@@ -53,13 +53,16 @@ jobs:
 
 Required check: `Terraform / Terraform Checks`. A root that uses the private registry (`source =
 "app.terraform.io/…"`) fails without `TF_API_TOKEN`; a repository that uses only the public registry can leave the
-secret out.
+secret out. The early check for the token is best-effort (see [What it checks](#what-it-checks)): a private source it
+misses fails at `terraform init` instead, with the registry's authentication error.
 
 ### A module repository
 
-One module at the repository root, with `examples/` and `tests/` inside. `tflint_recursive` lints the root and every
-module below it (`modules/`, `examples/`) in one job; `terraform_versions` validates and tests the module with each
-version, for example the current one and the oldest one it supports. Callers' workspaces often run older versions
+One module at the repository root, with `examples/` and `tests/` inside. List the root and each example in `roots`:
+an example is a root module that calls the module, so validating it catches a change to the module that breaks its
+callers, such as a renamed variable. `tflint_recursive` lints the root and every module below it (`modules/`,
+`examples/`) in one job; `terraform_versions` validates and tests the module and its examples with each version, for
+example the current one and the oldest one it supports. Callers' workspaces often run older versions
 than CI, and an expression can pass on one version and fail on another: Terraform 1.7.0 evaluates both sides of `||`
 and `&&`, so a validation like `var.x == null || contains(…, var.x)` fails there.
 
@@ -71,7 +74,7 @@ jobs:
     permissions:
       contents: read
     with:
-      roots: '["."]'
+      roots: '[".", "examples/basic"]'
       tflint_recursive: true
       # terraform fmt uses terraform_version; validate and test run once per terraform_versions entry.
       terraform_version: 1.17.2
@@ -91,11 +94,18 @@ Dependabot's `github-actions` ecosystem proposes the next release's SHA and rewr
 
 | Job | What it does |
 |-----|--------------|
-| **Prepare** | Checks and expands the inputs: `roots` and `tflint_paths` must be JSON lists of strings, every root must be a directory, and every explicit tflint path must match at least one directory. A mistake fails here rather than linting nothing. |
+| **Prepare** | Checks and expands the inputs: `roots` and `tflint_paths` must each be one JSON list of relative paths in the repository (no leading `/`, no `..`), every root must be a directory, and every explicit tflint path must match at least one directory; `terraform_versions` must be one non-empty JSON list. Paths are normalised (`./terraform/` is `terraform`), repeated versions are dropped, and with `tflint_recursive` a tflint path below another one is dropped. A mistake fails here rather than linting nothing. |
 | **Terraform fmt** | `terraform fmt -check -diff -recursive` over the whole repository, with `terraform_version`. |
-| **Validate `<root>`** | Per root, and per Terraform version with `terraform_versions` (then named `Validate <root> (Terraform <version>)`): fails without `TF_API_TOKEN` if the root uses the private registry, then `terraform init -backend=false`, `terraform validate` and, if the root has `*.tftest.hcl` or `*.tftest.json` files in it or in `tests/`, `terraform test`. |
-| **TFLint `<path>`** | Per tflint path: `tflint --init` and `tflint` with the repository's `.tflint.hcl` (if there is one), `--recursive` with `tflint_recursive`. The plugins are cached by the `.tflint.hcl`'s hash. |
+| **Validate `<root>`** | Per root, and per Terraform version with `terraform_versions` (then named `Validate <root> (Terraform <version>)`): fails without `TF_API_TOKEN` if the root uses the private registry (best-effort, see below), then `terraform init -backend=false`, `terraform validate` and, if the root has `*.tftest.hcl` or `*.tftest.json` files in it or in `tests/`, `terraform test`. |
+| **TFLint `<path>`** | Per tflint path, in that path: `tflint --init` and `tflint` with the repository's `.tflint.hcl` if there is one, otherwise with the path's own; `--recursive` with `tflint_recursive`. The plugins are cached by the hash of every `.tflint.hcl`. |
 | **Terraform Checks** | The one check to require: fails unless every job above succeeded or was skipped because it had nothing to do. |
+
+`TF_API_TOKEN` reaches only the token check and `terraform init`, which installs the modules; validate, test and
+the actions don't get it.
+
+The token check is best-effort: it looks for `source = "app.terraform.io/…"` lines in the root's `.tf` files. A private
+source it doesn't see (in a `.tf.json` file, a one-line `module` block or a local module outside the root) still fails
+without the token, at `terraform init`, with the registry's authentication error instead of the check's message.
 
 `terraform validate` (only that step) gets placeholders for `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID` and
 `GITHUB_APP_PEM_FILE`, which the GitHub provider's empty `app_auth {}` requires; validate configures no provider and
@@ -111,8 +121,8 @@ required input or secret, more permissions) is a major release.
 
 | Item | Value |
 |------|-------|
-| Inputs | `terraform_version` (required): the Terraform version the workspaces run, e.g. `1.17.2`; fmt uses it, and so do validate and test unless `terraform_versions` is set.<br>`roots` (default `'["terraform"]'`): JSON list of the root modules to init, validate and test; explicit directories, no discovery or globs, may be empty. A module repository passes `'["."]'`.<br>`tflint_paths` (default `""`): JSON list of directories to lint; bash globs (with `**`) are expanded, and each entry must match at least one directory. Empty: the roots and `terraform/modules/*`. `'[]'` lints nothing.<br>`tflint_recursive` (boolean, default `false`): lint each tflint path with `tflint --recursive`.<br>`terraform_versions` (default `""`): JSON list of Terraform versions to validate and test each root with. Empty: `terraform_version` only.<br>`tflint_version` (default `v0.66.0`) and `tflint_checksums` (default: the SHA-256 of that version's `tflint_linux_amd64.zip`): the TFLint version and the checksums its download must match. Change both together, from the release's `checksums.txt`; an empty `tflint_checksums` skips the verification. |
-| Secrets | `TF_API_TOKEN` (optional): API token for the private registry at `app.terraform.io`, used as `TF_TOKEN_app_terraform_io` by init, validate and test to fetch private registry modules. |
+| Inputs | `terraform_version` (required): the Terraform version the workspaces run, e.g. `1.17.2`; fmt uses it, and so do validate and test unless `terraform_versions` is set.<br>`roots` (default `'["terraform"]'`): JSON list of the root modules to init, validate and test; relative directories in the repository, no discovery or globs, may be empty. A module repository passes the root and each example, e.g. `'[".", "examples/basic"]'`.<br>`tflint_paths` (default `""`): JSON list of directories to lint; an entry that isn't an existing directory is expanded as a bash glob (with `**`), and each entry must match at least one directory. Empty: the roots and `terraform/modules/*`. `'[]'` lints nothing.<br>`tflint_recursive` (boolean, default `false`): lint each tflint path with `tflint --recursive`.<br>`terraform_versions` (default `""`): JSON list of Terraform versions to validate and test each root with. Empty: `terraform_version` only.<br>`tflint_version` (default `v0.66.0`) and `tflint_checksums` (default: the SHA-256 of that version's `tflint_linux_amd64.zip`): the TFLint version and the checksums its download must match. Change both together, from the release's `checksums.txt`; an empty `tflint_checksums` skips the verification. |
+| Secrets | `TF_API_TOKEN` (optional): API token for the private registry at `app.terraform.io`, used as `TF_TOKEN_app_terraform_io` by the token check and `terraform init` only, to fetch private registry modules. |
 | Outputs | none |
 | Permissions the caller must grant | `contents: read` |
 | Job (shared workflow) | `result`, named `Terraform Checks`: callers require `<calling job name> / Terraform Checks`. The other jobs' names may change in a minor release. |
@@ -161,11 +171,11 @@ which use only the public registry. Every job is meant to succeed; none fails by
 | Check | What it tests |
 |-------|---------------|
 | `Roots / Terraform Checks` | Calls the workflow (`uses: ./.github/workflows/terraform-checks.yaml`) in roots mode on `tests/root`: a provider from the public registry, a local module, a `terraform test`, a `cloud` block that `init -backend=false` skips, tflint paths given as a glob. |
-| `Module / Terraform Checks` | Calls it in module mode on `tests/module`: validate and test with two Terraform versions, `tflint --recursive` over the module and its example. |
-| `Failure cases` | What must fail, without failing a job: it reads the Prepare and private registry guard scripts from `terraform-checks.yaml` and runs them. Malformed inputs must exit with their error, valid inputs must expand as documented (paths normalised, nested paths dropped with `tflint_recursive`), and the guard must ask for the token only for a real private module source, not a commented-out one. Finally `terraform validate` must reject `tests/invalid`. |
+| `Module / Terraform Checks` | Calls it in module mode on `tests/module` and its example as roots: validate and test with two Terraform versions, `tflint --recursive` over the module and its example. |
+| `Failure cases` | What must fail, without failing a job: it reads the Prepare and private registry guard scripts from `terraform-checks.yaml` and runs them. Malformed inputs must exit with their error, valid inputs must expand as documented (paths normalised, nested paths dropped with `tflint_recursive`, repeated versions dropped), and the guard must ask for the token, with its message, only for a real private module source, not a commented-out one. It runs the TFLint init and lint scripts on a lint path that has its own `.tflint.hcl` and none at the root, and checks that `terraform validate` rejects `tests/invalid` for its undeclared variable. |
 
 A job that calls a reusable workflow can't use `continue-on-error`, so the failure cases don't call the workflow:
-they run its scripts, which take their inputs from `env` for that reason. A change to those scripts is therefore what
+they run its scripts, read from the workflow file, which take their inputs from `env` for that reason. A change to those scripts is therefore what
 gets tested.
 
 `tests/invalid` stays formatted: `terraform fmt -recursive` of the other test jobs covers it too. The fixtures also

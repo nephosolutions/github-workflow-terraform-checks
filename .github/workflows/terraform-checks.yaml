@@ -7,8 +7,9 @@
 #
 # - Roots mode (the default): one or more root modules, e.g. one root in terraform/ and local modules in
 #   terraform/modules/. A repository with several roots lists them, e.g. roots: '["terraform/a", "terraform/b"]'.
-# - Module mode: one module at the repository root, with examples/ and tests/ inside: roots: '["."]',
-#   tflint_recursive: true, and optionally terraform_versions to validate and test against several versions.
+# - Module mode: one module at the repository root, with examples/ and tests/ inside: the root and each example as
+#   roots, e.g. roots: '[".", "examples/basic"]', tflint_recursive: true, and optionally terraform_versions to
+#   validate and test against several versions.
 #
 # Callers pin this workflow by commit SHA, let their dependency update bot propose updates, and pass only TF_API_TOKEN,
 # never `secrets: inherit`.
@@ -20,7 +21,7 @@
 # without `app_auth`, so a test that plans with the real provider would try App auth with them.
 #
 # Enforced here: an explicitly passed root or tflint path must exist, and a root that uses the private registry fails
-# without TF_API_TOKEN. The job name "Terraform Checks" is part of the interface: callers require the check
+# without TF_API_TOKEN (best-effort, see that step). The job name "Terraform Checks" is part of the interface: callers require the check
 # "<calling job's name> / Terraform Checks", e.g. "Terraform / Terraform Checks". Nothing is retried: when a download
 # fails because a service is down (e.g. a 504 from github.com), re-run the failed jobs once the service is back.
 name: Terraform Checks
@@ -30,9 +31,9 @@ on:
     inputs:
       roots:
         description: >-
-          JSON list of the root modules to init, validate and test. Explicit directories, no discovery or globs; may
-          be empty.
-          terraform fmt covers the whole repository either way. A module repository passes '["."]'.
+          JSON list of the root modules to init, validate and test: relative directories in the repository, no
+          discovery or globs; may be empty. terraform fmt covers the whole repository either way. A module repository
+          passes the root and each example, e.g. '[".", "examples/basic"]'.
         type: string
         default: '["terraform"]'
       tflint_paths:
@@ -50,13 +51,13 @@ on:
         default: false
       terraform_version:
         description: >-
-          The Terraform version the workspaces run, e.g. 1.17.1. terraform fmt uses it, and so do validate and test
+          The Terraform version the workspaces run, e.g. 1.17.2. terraform fmt uses it, and so do validate and test
           unless terraform_versions is set.
         type: string
         required: true
       terraform_versions:
         description: >-
-          JSON list of Terraform versions to init, validate and test each root with, e.g. '["1.17.1", "1.7.0"]' for a
+          JSON list of Terraform versions to init, validate and test each root with, e.g. '["1.17.2", "1.7.0"]' for a
           module that supports older versions than the current one. Empty: terraform_version only.
         type: string
         default: ""
@@ -109,19 +110,25 @@ jobs:
           set -euo pipefail
           shopt -s globstar
 
-          # Fails here, not with a confusing error later or, worse, by linting nothing: every list input must be a
-          # JSON list of strings. Entries are read line by line, so a path may contain spaces and isn't globbed.
-          require_list() {
-            if ! jq -e 'type == "array" and all(type == "string")' <<< "$2" > /dev/null 2>&1; then
-              echo "::error::$1 must be a JSON list of strings, e.g. '[\"terraform\"]', not: $2"
+          # Fails here, not with a confusing error later or, worse, by linting nothing: roots and tflint_paths must be
+          # exactly one JSON list of relative paths inside the repository (not empty, no leading /, no ..). -s reads
+          # the whole input, so two lists in a row don't pass as the last one. Entries are read line by line, so a
+          # path may contain spaces and isn't word-split or globbed.
+          require_paths() {
+            if ! jq -es 'length == 1 and (.[0] | type == "array" and all(
+                  type == "string" and length > 0 and (startswith("/") | not) and (split("/") | index("..") | not)))' \
+                <<< "$2" > /dev/null 2>&1; then
+              echo "::error::$1 must be a JSON list of relative paths in the repository, e.g. '[\"terraform\"]'," \
+                "not: $2"
               exit 1
             fi
           }
 
-          # Paths without trailing slashes or a leading ./, so "terraform/" and "./terraform" are one "terraform".
-          normalise='def norm: sub("/+$"; "") | sub("^(\\./)+"; "") | if . == "" then "." else . end;'
+          # One spelling per path: no repeated, trailing or leading ./ slashes, so "terraform/", "./terraform" and
+          # ".//terraform" are all "terraform", and "./" is ".".
+          normalise='def norm: gsub("/+"; "/") | sub("/$"; "") | sub("^(\\./)+"; "") | if . == "" then "." else . end;'
 
-          require_list roots "${ROOTS}"
+          require_paths roots "${ROOTS}"
           roots=$(jq -c "${normalise}"' map(norm) | unique' <<< "${ROOTS}")
           while IFS= read -r root; do
             if [ ! -d "${root}" ]; then
@@ -132,9 +139,14 @@ jobs:
 
           paths=()
           if [ -n "${TFLINT_PATHS}" ]; then
-            # Explicit paths: each one must match at least one directory. Bash globs (with **) are expanded.
-            require_list tflint_paths "${TFLINT_PATHS}"
+            # Explicit paths: each one must match at least one directory. An existing directory is taken as it is,
+            # even with [, * or ? in its name; anything else is expanded as a bash glob (with **).
+            require_paths tflint_paths "${TFLINT_PATHS}"
             while IFS= read -r pattern; do
+              if [ -d "${pattern}" ]; then
+                paths+=("${pattern}")
+                continue
+              fi
               matches=0
               while IFS= read -r path; do
                 if [ -d "${path}" ]; then
@@ -172,13 +184,15 @@ jobs:
 
           if [ -n "${TERRAFORM_VERSIONS}" ]; then
             # Checked before it is parsed, so a typo gets this message rather than a bare jq error.
-            if ! jq -e 'type == "array" and length > 0 and all(type == "string" and length > 0)' \
+            if ! jq -es 'length == 1 and (.[0] | type == "array" and length > 0 and all(type == "string" and length > 0))' \
               <<< "${TERRAFORM_VERSIONS}" > /dev/null 2>&1; then
               echo "::error::terraform_versions must be a non-empty JSON list of versions," \
                 "e.g. '[\"1.17.2\", \"1.7.0\"]', or unset, not: ${TERRAFORM_VERSIONS}"
               exit 1
             fi
-            terraform_versions=$(jq -c . <<< "${TERRAFORM_VERSIONS}")
+            # A repeated version would run the same Validate job twice; the first occurrence keeps its place.
+            terraform_versions=$(jq -c 'reduce .[] as $version ([]; if index([$version]) then . else . + [$version] end)' \
+              <<< "${TERRAFORM_VERSIONS}")
           else
             terraform_versions=$(jq -cn --arg version "${TERRAFORM_VERSION}" '[$version]')
           fi
@@ -225,10 +239,11 @@ jobs:
       matrix:
         root: ${{ fromJSON(needs.prepare.outputs.roots) }}
         terraform_version: ${{ fromJSON(needs.prepare.outputs.terraform_versions) }}
+    # TF_API_TOKEN goes only to the two steps that need it, the token check and terraform init: not to the actions,
+    # nor to terraform test, where a provider that reads TF_TOKEN_app_terraform_io could act with it.
     env:
       ROOT: ${{ matrix.root }}
       TF_IN_AUTOMATION: "true"
-      TF_TOKEN_app_terraform_io: ${{ secrets.TF_API_TOKEN }}
     steps:
       - name: Check out code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -243,9 +258,13 @@ jobs:
 
       - name: Require TF_API_TOKEN for the private registry
         working-directory: ${{ matrix.root }}
+        env:
+          TF_TOKEN_app_terraform_io: ${{ secrets.TF_API_TOKEN }}
         run: |
           # Only module sources in the private registry need the token; URLs in comments or outputs don't, hence
-          # the anchor: a commented-out source line doesn't count.
+          # the anchor: a commented-out source line doesn't count. Best-effort: it reads the root's *.tf files only,
+          # line by line. A private source elsewhere (a .tf.json file, a one-line module block, a local module
+          # outside the root) fails at terraform init instead, with the registry's authentication error.
           if grep -rEqs --include='*.tf' '^[[:space:]]*source[[:space:]]*=[[:space:]]*"app\.terraform\.io/' . &&
             [ -z "${TF_TOKEN_app_terraform_io}" ]; then
             echo "::error::${ROOT} uses the private registry; pass the secret TF_API_TOKEN"
@@ -254,6 +273,8 @@ jobs:
 
       - name: terraform init (without backend)
         working-directory: ${{ matrix.root }}
+        env:
+          TF_TOKEN_app_terraform_io: ${{ secrets.TF_API_TOKEN }}
         run: terraform init -backend=false -input=false
 
       - name: terraform validate
@@ -296,12 +317,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # The plugins (rulesets) and their versions are set in the caller's .tflint.hcl; the cache follows it.
+      # The plugins (rulesets) and their versions are set in the caller's .tflint.hcl files; the cache follows them.
       - name: Cache the plugins
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.tflint.d/plugins
-          key: tflint-${{ runner.os }}-${{ hashFiles('.tflint.hcl') }}
+          key: tflint-${{ runner.os }}-${{ hashFiles('**/.tflint.hcl') }}
 
       # A pinned version and its checksum, never "latest": every run lints with the binary that was reviewed, and a
       # broken or compromised TFLint release reaches callers only through a release of this workflow.
@@ -311,14 +332,26 @@ jobs:
           tflint_version: ${{ inputs.tflint_version }}
           checksums: ${{ inputs.tflint_checksums }}
 
+      # Init and lint run in the lint path with the same configuration: the repository's .tflint.hcl if there is one,
+      # otherwise the lint path's own (with --recursive, each directory's own). So init installs the plugins that
+      # the lint step's configuration names, wherever it lives.
       - name: tflint --init
         env:
           # https://github.com/terraform-linters/tflint/blob/master/docs/user-guide/plugins.md#avoiding-rate-limiting
           GITHUB_TOKEN: ${{ github.token }}
+          LINT_PATH: ${{ matrix.path }}
+          RECURSIVE: ${{ inputs.tflint_recursive }}
         run: |
           config=()
-          [ -f .tflint.hcl ] && config=(--config "${GITHUB_WORKSPACE}/.tflint.hcl")
-          tflint --init "${config[@]}"
+          if [ -f .tflint.hcl ]; then
+            config=(--config "${GITHUB_WORKSPACE}/.tflint.hcl")
+          fi
+          cd "${LINT_PATH}"
+          if [ "${RECURSIVE}" = true ]; then
+            tflint --init --recursive "${config[@]}"
+          else
+            tflint --init "${config[@]}"
+          fi
 
       - name: tflint
         env:
@@ -326,13 +359,15 @@ jobs:
           RECURSIVE: ${{ inputs.tflint_recursive }}
         run: |
           config=()
-          [ -f .tflint.hcl ] && config=(--config "${GITHUB_WORKSPACE}/.tflint.hcl")
+          if [ -f .tflint.hcl ]; then
+            config=(--config "${GITHUB_WORKSPACE}/.tflint.hcl")
+          fi
+          cd "${LINT_PATH}"
           if [ "${RECURSIVE}" = true ]; then
             # --recursive lints every directory below the current one that holds .tf files.
-            cd "${LINT_PATH}"
             tflint --recursive "${config[@]}" -f compact
           else
-            tflint --chdir "${LINT_PATH}" "${config[@]}" -f compact
+            tflint "${config[@]}" -f compact
           fi
 
   # The one required check: it fails unless every job above succeeded or was skipped because it had nothing to do.
