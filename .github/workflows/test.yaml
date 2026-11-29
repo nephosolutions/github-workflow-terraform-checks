@@ -91,6 +91,14 @@ jobs:
           prepare="${RUNNER_TEMP}/prepare.sh"
           failed=0
 
+          # Prints a command's output indented under the error it belongs to.
+          indent() {
+            local line
+            while IFS= read -r line; do
+              printf '  | %s\n' "${line}"
+            done <<< "$1"
+          }
+
           # Runs Prepare with the given inputs (NAME=value) and defaults for the others; sets rc, log and outputs.
           run_prepare() {
             local outputs_file
@@ -110,7 +118,7 @@ jobs:
               echo "ok: $* fails with: ${want}"
             else
               echo "::error::Prepare with $* should fail with '${want}', but exited ${rc}."
-              sed 's/^/  | /' <<< "${log}${outputs}"
+              indent "${log}${outputs}"
               failed=1
             fi
           }
@@ -124,7 +132,7 @@ jobs:
               echo "ok: $* gives ${want}"
             else
               echo "::error::Prepare with $* should give '${want}', but exited ${rc}."
-              sed 's/^/  | /' <<< "${log}${outputs}"
+              indent "${log}${outputs}"
               failed=1
             fi
           }
@@ -161,6 +169,14 @@ jobs:
           guard="${RUNNER_TEMP}/guard.sh"
           failed=0
 
+          # Prints a command's output indented under the error it belongs to.
+          indent() {
+            local line
+            while IFS= read -r line; do
+              printf '  | %s\n' "${line}"
+            done <<< "$1"
+          }
+
           commented="${RUNNER_TEMP}/commented"
           private="${RUNNER_TEMP}/private"
           mkdir -p "${commented}" "${private}"
@@ -176,7 +192,7 @@ jobs:
               echo "ok: $1"
             else
               echo "::error::$1: expected exit $2, got ${rc}."
-              sed 's/^/  | /' <<< "${log}"
+              indent "${log}"
               failed=1
             fi
           }
