@@ -2,24 +2,23 @@
 # SPDX-FileCopyrightText: 2026 NephoSolutions srl
 # SPDX-License-Identifier: Apache-2.0
 #
-# Tests terraform-checks.yaml from the pull request under review, on the fixtures in tests/. Runs on every pull
-# request, with no paths filter: a required check that doesn't run blocks the pull request.
+# Tests terraform-checks.yaml from the pull request under review. Runs on every pull request, with no paths filter: a
+# required check that doesn't run blocks the pull request. Every job is meant to succeed; none fails by design.
 #
-# - Roots: roots mode on tests/root (the hashicorp/random provider from the public registry, a local module, a
-#   terraform test, a cloud block that init -backend=false skips), with tflint paths given as a glob.
+# - Roots: roots mode on tests/root (a provider from the public registry, a local module, a terraform test, a cloud
+#   block that init -backend=false skips), with tflint paths given as a glob.
 # - Module: module mode on tests/module, validated and tested with two Terraform versions, tflint --recursive.
-# - Invalid: tests/invalid has an error only terraform validate finds. A job that calls a reusable workflow can't
-#   use continue-on-error, so "Invalid / Terraform Checks" fails, as it should, and the run shows a failed job.
-#   "Invalid code fails" then checks through the API that it failed exactly there: init succeeded, validate
-#   failed, fmt succeeded, and Terraform Checks reported the failure. That job is the check that counts.
+# - Failure cases: what must fail, tested without failing a job. A job that calls a reusable workflow can't use
+#   continue-on-error, so this job runs the shipped workflow's own scripts, read from terraform-checks.yaml, and
+#   asserts their results: Prepare rejects malformed inputs with an error and expands valid ones as documented, the
+#   private registry guard needs the token only for real private sources, and terraform validate rejects
+#   tests/invalid.
 #
-# Required checks: "Roots / Terraform Checks", "Module / Terraform Checks" and "Invalid code fails", never
-# "Invalid / Terraform Checks". They are the job names (the called job's after a slash), so rename a job here and in
-# github-organization's manifest together.
+# Required checks: "Roots / Terraform Checks", "Module / Terraform Checks" and "Failure cases". They are the job names
+# (the called job's after a slash), so rename a job here and in github-organization's manifest together.
 #
-# tests/invalid stays formatted and is a root only of the Invalid job: terraform fmt -recursive of the other jobs
-# covers it too and must pass. Running the workflow from ./ is no release loop: it calls itself, not another shared
-# workflow.
+# tests/invalid is a root of no reusable workflow call, but terraform fmt -recursive of the other jobs covers it, so
+# it stays formatted. Running the workflow from ./ is no release loop: it calls itself, not another shared workflow.
 name: Test
 
 on:
@@ -53,63 +52,149 @@ jobs:
       roots: '["tests/module"]'
       tflint_recursive: true
       terraform_version: 1.17.2
-      # The current version, and the oldest one that runs terraform test with mocked providers.
+      # The current version, and the oldest one the fixture supports (required_version >= 1.7.0).
       terraform_versions: '["1.17.2", "1.7.0"]'
 
-  invalid:
-    name: Invalid
-    uses: ./.github/workflows/terraform-checks.yaml
+  failure-cases:
+    name: Failure cases
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
     permissions:
       contents: read
-    with:
-      roots: '["tests/invalid"]'
-      # Only validate is meant to fail; tflint would report the same error.
-      tflint_paths: "[]"
-      terraform_version: 1.17.2
-
-  invalid-fails:
-    name: Invalid code fails
-    needs: invalid
-    if: always()
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    permissions:
-      # Reads this run's jobs and steps.
-      actions: read
     steps:
-      - name: Check that the invalid code failed validate and nothing else
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+
+      # The scripts take their inputs from env, never from ${{ }} expressions, so they run here as they run in the
+      # workflow. yq is preinstalled on the runner image.
+      - name: Read the scripts from the shipped workflow
         env:
-          RESULT: ${{ needs.invalid.result }}
-          GH_TOKEN: ${{ github.token }}
-          # One line per job or step: "<job>: <conclusion>" or "<job> > <step>: <conclusion>".
-          EXPECTED: |
-            Invalid / Prepare: success
-            Invalid / Terraform fmt: success
-            Invalid / Validate tests/invalid > terraform init (without backend): success
-            Invalid / Validate tests/invalid > terraform validate: failure
-            Invalid / Validate tests/invalid: failure
-            Invalid / Terraform Checks: failure
+          WORKFLOW: .github/workflows/terraform-checks.yaml
         run: |
           set -euo pipefail
-          if [ "${RESULT}" != failure ]; then
-            echo "::error::The Invalid job's result is '${RESULT}'; it must fail on tests/invalid."
-            exit 1
-          fi
+          yq -e '.jobs.prepare.steps[] | select(.id == "lists") | .run' "${WORKFLOW}" > "${RUNNER_TEMP}/prepare.sh"
+          yq -e '.jobs.validate.steps[] | select(.name == "Require TF_API_TOKEN for the private registry") | .run' \
+            "${WORKFLOW}" > "${RUNNER_TEMP}/guard.sh"
 
-          # filter=latest: the latest attempt of each job, so re-running the failed jobs works.
-          actual=$(gh api --paginate \
-            "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=latest&per_page=100" \
-            --jq '.jobs[] | select(.name | startswith("Invalid / ")) |
-              (.name + ": " + (.conclusion // "none")),
-              (.name + " > " + (.steps[] | .name + ": " + (.conclusion // "none")))')
-          echo "${actual}"
-
+      - name: Prepare rejects malformed inputs and expands valid ones
+        run: |
+          # The exit codes are what is tested, so a failing command must not end the step (GitHub runs bash -e).
+          set +e -uo pipefail
+          prepare="${RUNNER_TEMP}/prepare.sh"
           failed=0
-          while read -r line; do
-            [ -n "${line}" ] || continue
-            if ! grep -Fxq -- "${line}" <<< "${actual}"; then
-              echo "::error::Expected '${line}'."
+
+          # Runs Prepare with the given inputs (NAME=value) and defaults for the others; sets rc, log and outputs.
+          run_prepare() {
+            local outputs_file
+            outputs_file=$(mktemp)
+            log=$(env ROOTS='[]' TFLINT_PATHS= RECURSIVE=false TERRAFORM_VERSION=1.17.2 TERRAFORM_VERSIONS= \
+              GITHUB_OUTPUT="${outputs_file}" "$@" bash "${prepare}" 2>&1)
+            rc=$?
+            outputs=$(cat "${outputs_file}")
+          }
+
+          # must_fail <text of the error> <inputs…>: Prepare exits 1 with an ::error:: that contains the text.
+          must_fail() {
+            local want=$1
+            shift
+            run_prepare "$@"
+            if [ "${rc}" -eq 1 ] && grep -q -F -- "::error::${want}" <<< "${log}"; then
+              echo "ok: $* fails with: ${want}"
+            else
+              echo "::error::Prepare with $* should fail with '${want}', but exited ${rc}."
+              echo "${log}${outputs}" | sed 's/^/  | /'
               failed=1
             fi
-          done <<< "${EXPECTED}"
+          }
+
+          # must_output <output line> <inputs…>: Prepare succeeds and writes exactly this output line.
+          must_output() {
+            local want=$1
+            shift
+            run_prepare "$@"
+            if [ "${rc}" -eq 0 ] && grep -q -F -x -- "${want}" <<< "${outputs}"; then
+              echo "ok: $* gives ${want}"
+            else
+              echo "::error::Prepare with $* should give '${want}', but exited ${rc}."
+              echo "${log}${outputs}" | sed 's/^/  | /'
+              failed=1
+            fi
+          }
+
+          must_fail "roots must be a JSON list of strings" ROOTS='"tests/root"'
+          must_fail "roots must be a JSON list of strings" ROOTS='{"a": "tests/root"}'
+          must_fail "root 'tests/*' is not a directory" ROOTS='["tests/*"]'
+          must_fail "root 'tests/none' is not a directory" ROOTS='["tests/none"]'
+          must_fail "tflint_paths must be a JSON list of strings" TFLINT_PATHS='tests/root'
+          must_fail "tflint_paths must be a JSON list of strings" TFLINT_PATHS='["tests/root",]'
+          must_fail "tflint path 'tests/root/main.tf' matches no directory" TFLINT_PATHS='["tests/root/main.tf"]'
+          must_fail "tflint path 'tests/none/*' matches no directory" TFLINT_PATHS='["tests/root", "tests/none/*"]'
+          must_fail "terraform_versions must be a non-empty JSON list" TERRAFORM_VERSIONS='["1.17.2"'
+          must_fail "terraform_versions must be a non-empty JSON list" TERRAFORM_VERSIONS='[]'
+          must_fail "terraform_versions must be a non-empty JSON list" TERRAFORM_VERSIONS='[""]'
+
+          must_output 'roots=["tests/root"]' ROOTS='["tests/root/", "./tests/root"]'
+          must_output 'tflint_paths=["tests/root"]' ROOTS='["tests/root"]'
+          must_output 'tflint_paths=[]' ROOTS='["tests/root"]' TFLINT_PATHS='[]'
+          must_output 'tflint_paths=["tests/root","tests/root/modules/label"]' \
+            TFLINT_PATHS='["tests/root", "tests/root/modules/*"]'
+          must_output 'tflint_paths=["tests/root"]' RECURSIVE=true \
+            TFLINT_PATHS='["tests/root", "tests/root/modules/*"]'
+          must_output 'tflint_paths=["."]' RECURSIVE=true TFLINT_PATHS='[".", "tests/module"]'
+          must_output 'terraform_versions=["1.17.2"]' ROOTS='[]'
+          must_output 'terraform_versions=["1.17.2","1.7.0"]' TERRAFORM_VERSIONS='["1.17.2", "1.7.0"]'
+
           exit "${failed}"
+
+      - name: The private registry guard needs the token only for private sources
+        run: |
+          # The exit codes are what is tested, so a failing command must not end the step (GitHub runs bash -e).
+          set +e -uo pipefail
+          guard="${RUNNER_TEMP}/guard.sh"
+          failed=0
+
+          commented="${RUNNER_TEMP}/commented"
+          private="${RUNNER_TEMP}/private"
+          mkdir -p "${commented}" "${private}"
+          printf '# source = "app.terraform.io/example/network/generic"\n' > "${commented}/main.tf"
+          printf 'module "network" {\n  source = "app.terraform.io/example/network/generic"\n}\n' > "${private}/main.tf"
+
+          # check <description> <expected exit code> <directory> <token>
+          check() {
+            local log rc
+            log=$(cd "$3" && ROOT="$3" TF_TOKEN_app_terraform_io="$4" bash "${guard}" 2>&1)
+            rc=$?
+            if [ "${rc}" -eq "$2" ]; then
+              echo "ok: $1"
+            else
+              echo "::error::$1: expected exit $2, got ${rc}."
+              echo "${log}" | sed 's/^/  | /'
+              failed=1
+            fi
+          }
+
+          check "a commented-out private source passes without a token" 0 "${commented}" ""
+          check "a private source fails without a token" 1 "${private}" ""
+          check "a private source passes with a token" 0 "${private}" "placeholder"
+          exit "${failed}"
+
+      - name: terraform validate rejects tests/invalid
+        working-directory: tests/invalid
+        env:
+          TF_IN_AUTOMATION: "true"
+        run: |
+          set -euo pipefail
+          terraform init -backend=false -input=false
+          if terraform validate -no-color; then
+            echo "::error::terraform validate accepted tests/invalid, which refers to an undeclared variable."
+            exit 1
+          fi
+          echo "ok: terraform validate rejected tests/invalid"

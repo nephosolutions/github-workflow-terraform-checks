@@ -2,8 +2,8 @@
 
 NephoSolutions' shared static Terraform checks, as a reusable workflow: `terraform fmt`, `terraform init` (without
 backend), `terraform validate` and `terraform test` for each root module, and TFLint, reported as one check,
-**Terraform Checks**. Repositories with root modules (HCP Terraform workspaces) and Terraform module repositories call
-it from their pull request workflows. Plans and applies run in HCP Terraform, not here.
+**Terraform Checks**. Repositories with root modules and Terraform module repositories call it from their pull request
+workflows. It plans and applies nothing.
 
 ## Usage
 
@@ -45,8 +45,9 @@ jobs:
       terraform_version: 1.17.2
       # roots: '["terraform/root-a", "terraform/root-b"]'
     secrets:
-      # An HCP Terraform team token; it fetches private registry modules. Pass it by name, never `secrets: inherit`.
-      # Runs that Dependabot triggers only see Dependabot secrets: give it a registry-only token of the same name.
+      # An API token for the private registry at app.terraform.io. Pass it by name, never `secrets: inherit`.
+      # Runs that a dependency update bot triggers may only see that bot's own secrets: store a registry-only token
+      # there under the same name.
       TF_API_TOKEN: ${{ secrets.TF_API_TOKEN }}
 ```
 
@@ -111,7 +112,7 @@ required input or secret, more permissions) is a major release.
 | Item | Value |
 |------|-------|
 | Inputs | `terraform_version` (required): the Terraform version the workspaces run, e.g. `1.17.2`; fmt uses it, and so do validate and test unless `terraform_versions` is set.<br>`roots` (default `'["terraform"]'`): JSON list of the root modules to init, validate and test; explicit directories, no discovery or globs, may be empty. A module repository passes `'["."]'`.<br>`tflint_paths` (default `""`): JSON list of directories to lint; bash globs (with `**`) are expanded, and each entry must match at least one directory. Empty: the roots and `terraform/modules/*`. `'[]'` lints nothing.<br>`tflint_recursive` (boolean, default `false`): lint each tflint path with `tflint --recursive`.<br>`terraform_versions` (default `""`): JSON list of Terraform versions to validate and test each root with. Empty: `terraform_version` only.<br>`tflint_version` (default `v0.66.0`) and `tflint_checksums` (default: the SHA-256 of that version's `tflint_linux_amd64.zip`): the TFLint version and the checksums its download must match. Change both together, from the release's `checksums.txt`; an empty `tflint_checksums` skips the verification. |
-| Secrets | `TF_API_TOKEN` (optional): HCP Terraform team token, used as `TF_TOKEN_app_terraform_io` by init, validate and test to fetch private registry modules. |
+| Secrets | `TF_API_TOKEN` (optional): API token for the private registry at `app.terraform.io`, used as `TF_TOKEN_app_terraform_io` by init, validate and test to fetch private registry modules. |
 | Outputs | none |
 | Permissions the caller must grant | `contents: read` |
 | Job (shared workflow) | `result`, named `Terraform Checks`: callers require `<calling job name> / Terraform Checks`. The other jobs' names may change in a minor release. |
@@ -154,21 +155,21 @@ protection in the same step, or the pull request waits for a check that no longe
 
 ## Tests
 
-`.github/workflows/test.yaml` runs this workflow from the pull request under review (`uses:
-./.github/workflows/terraform-checks.yaml`) on the fixtures in `tests/`, which use only the public registry:
+`.github/workflows/test.yaml` tests this workflow from the pull request under review, on the fixtures in `tests/`,
+which use only the public registry. Every job is meant to succeed; none fails by design.
 
 | Check | What it tests |
 |-------|---------------|
-| `Roots / Terraform Checks` | Roots mode on `tests/root`: a provider from the public registry, a local module, a `terraform test`, a `cloud` block that `init -backend=false` skips, tflint paths given as a glob. |
-| `Module / Terraform Checks` | Module mode on `tests/module`: validate and test with two Terraform versions, `tflint --recursive` over the module and its example. |
-| `Invalid code fails` | That `tests/invalid`, which has an error only `terraform validate` finds, fails exactly there: it checks the jobs and steps of the `Invalid` call through the API (init succeeded, validate failed, fmt succeeded, `Terraform Checks` failed). |
+| `Roots / Terraform Checks` | Calls the workflow (`uses: ./.github/workflows/terraform-checks.yaml`) in roots mode on `tests/root`: a provider from the public registry, a local module, a `terraform test`, a `cloud` block that `init -backend=false` skips, tflint paths given as a glob. |
+| `Module / Terraform Checks` | Calls it in module mode on `tests/module`: validate and test with two Terraform versions, `tflint --recursive` over the module and its example. |
+| `Failure cases` | What must fail, without failing a job: it reads the Prepare and private registry guard scripts from `terraform-checks.yaml` and runs them. Malformed inputs must exit with their error, valid inputs must expand as documented (paths normalised, nested paths dropped with `tflint_recursive`), and the guard must ask for the token only for a real private module source, not a commented-out one. Finally `terraform validate` must reject `tests/invalid`. |
 
-These three are the checks that count. **`Invalid / Terraform Checks` fails on every pull request, as it should**: a
-job that calls a reusable workflow can't use `continue-on-error`, so the run always shows that failed job, and
-`Invalid code fails` turns it into a pass. Never require `Invalid / Terraform Checks`.
+A job that calls a reusable workflow can't use `continue-on-error`, so the failure cases don't call the workflow:
+they run its scripts, which take their inputs from `env` for that reason. A change to those scripts is therefore what
+gets tested.
 
-`tests/invalid` stays formatted: `terraform fmt -recursive` of every test job covers it too. The fixtures also pass
-`actionlint` and `YAML Lint`, which don't read `.tf` files. `.tflint.hcl` at the root configures TFLint for the
+`tests/invalid` stays formatted: `terraform fmt -recursive` of the other test jobs covers it too. The fixtures also
+pass this repository's lint checks, which don't read `.tf` files. `.tflint.hcl` at the root configures TFLint for the
 fixtures only.
 
 ## Lifecycle copies
@@ -245,9 +246,9 @@ commit message release-please reads; the Pull Request Check makes sure it's a Co
 | `feat!:`, `fix!:` or a `BREAKING CHANGE:` footer | major | an incompatible change of the [Interface](#interface) |
 | `ci:`, `docs:`, `chore:`, `refactor:`, `style:`, `test:`, `build:` | none | the rest; not listed in the changelog |
 
-**TFLint updates are made by hand:** Dependabot updates the action pins, not the `tflint_version` default. Update
-`tflint_version` and `tflint_checksums` together, from the release's `checksums.txt`, as a `deps:` pull request (a
-patch release).
+**TFLint updates are made by hand:** the dependency update bot updates the action pins, not the `tflint_version`
+default. Update `tflint_version` and `tflint_checksums` together, from the release's `checksums.txt`, as a `deps:`
+pull request (a patch release).
 
 **Dependabot `deps` bumps of the repository's own CI:** a workflow repository ships from `.github/workflows/`, next to
 its CI, and accepts the occasional patch release that changes nothing for callers.

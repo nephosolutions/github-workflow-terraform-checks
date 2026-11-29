@@ -2,21 +2,21 @@
 # SPDX-FileCopyrightText: 2026 NephoSolutions srl
 # SPDX-License-Identifier: Apache-2.0
 #
-# Terraform Checks: the shared static Terraform checks of the NephoSolutions repositories. Plans and applies run in
-# HCP Terraform, not here. Usage, both modes and the interface are in README.md.
+# Terraform Checks: the shared static Terraform checks of the NephoSolutions repositories. It plans and applies
+# nothing. Usage, both modes and the interface are in README.md.
 #
 # - Roots mode (the default): one or more root modules, e.g. one root in terraform/ and local modules in
 #   terraform/modules/. A repository with several roots lists them, e.g. roots: '["terraform/a", "terraform/b"]'.
 # - Module mode: one module at the repository root, with examples/ and tests/ inside: roots: '["."]',
 #   tflint_recursive: true, and optionally terraform_versions to validate and test against several versions.
 #
-# Callers pin this workflow by commit SHA, let Dependabot propose updates, and pass only TF_API_TOKEN, never
-# `secrets: inherit`.
+# Callers pin this workflow by commit SHA, let their dependency update bot propose updates, and pass only TF_API_TOKEN,
+# never `secrets: inherit`.
 #
-# terraform validate (only that step) gets placeholders for provider arguments that only HCP Terraform sets:
-# GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID and GITHUB_APP_PEM_FILE, which the GitHub provider's empty `app_auth {}`
-# requires (it fails closed in HCP Terraform instead of going anonymous). validate configures no provider and calls no
-# API, and HCP Terraform never sees them. terraform test doesn't get them: the GitHub provider reads these env vars even
+# terraform validate (only that step) gets placeholders for provider arguments that only the platform running plans
+# sets: GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID and GITHUB_APP_PEM_FILE, which the GitHub provider's empty
+# `app_auth {}` requires (it fails closed there instead of going anonymous). validate configures no provider and calls
+# no API, and the platform never sees them. terraform test doesn't get them: the GitHub provider reads these env vars even
 # without `app_auth`, so a test that plans with the real provider would try App auth with them.
 #
 # Enforced here: an explicitly passed root or tflint path must exist, and a root that uses the private registry fails
@@ -74,8 +74,8 @@ on:
     secrets:
       TF_API_TOKEN:
         description: >-
-          HCP Terraform team token used as TF_TOKEN_app_terraform_io to fetch private registry modules. Roots that use
-          the private registry fail without it.
+          API token for the private registry at app.terraform.io, used as TF_TOKEN_app_terraform_io to fetch private
+          registry modules. Roots that use the private registry fail without it.
         required: false
 
 permissions: {}
@@ -104,6 +104,7 @@ jobs:
           TFLINT_PATHS: ${{ inputs.tflint_paths }}
           TERRAFORM_VERSION: ${{ inputs.terraform_version }}
           TERRAFORM_VERSIONS: ${{ inputs.terraform_versions }}
+          RECURSIVE: ${{ inputs.tflint_recursive }}
         run: |
           set -euo pipefail
           shopt -s globstar
@@ -117,8 +118,11 @@ jobs:
             fi
           }
 
+          # Paths without trailing slashes or a leading ./, so "terraform/" and "./terraform" are one "terraform".
+          normalise='def norm: sub("/+$"; "") | sub("^(\\./)+"; "") | if . == "" then "." else . end;'
+
           require_list roots "${ROOTS}"
-          roots=$(jq -c . <<< "${ROOTS}")
+          roots=$(jq -c "${normalise}"' map(norm) | unique' <<< "${ROOTS}")
           while IFS= read -r root; do
             if [ ! -d "${root}" ]; then
               echo "::error::root '${root}' is not a directory"
@@ -154,14 +158,27 @@ jobs:
               fi
             done
           fi
-          tflint_paths=$(jq -cn '$ARGS.positional | unique' --args "${paths[@]}")
+          # With tflint_recursive, a path below another one (or below ".") is dropped: tflint --recursive on the
+          # outer path lints it already, and would otherwise report its findings twice.
+          tflint_paths=$(jq -cn --argjson recursive "${RECURSIVE}" "${normalise}"'
+            $ARGS.positional | map(norm) | unique
+            | if $recursive then
+                . as $all
+                | map(select(. as $path
+                    | any($all[]; . as $outer
+                        | $outer != $path and ($outer == "." or ($path | startswith($outer + "/"))))
+                    | not))
+              else . end' --args "${paths[@]}")
 
           if [ -n "${TERRAFORM_VERSIONS}" ]; then
-            terraform_versions=$(jq -c . <<< "${TERRAFORM_VERSIONS}")
-            if ! jq -e 'type == "array" and length > 0 and all(type == "string")' <<< "${terraform_versions}" > /dev/null; then
-              echo "::error::terraform_versions must be a non-empty JSON list of versions, or unset"
+            # Checked before it is parsed, so a typo gets this message rather than a bare jq error.
+            if ! jq -e 'type == "array" and length > 0 and all(type == "string" and length > 0)' \
+              <<< "${TERRAFORM_VERSIONS}" > /dev/null 2>&1; then
+              echo "::error::terraform_versions must be a non-empty JSON list of versions," \
+                "e.g. '[\"1.17.2\", \"1.7.0\"]', or unset, not: ${TERRAFORM_VERSIONS}"
               exit 1
             fi
+            terraform_versions=$(jq -c . <<< "${TERRAFORM_VERSIONS}")
           else
             terraform_versions=$(jq -cn --arg version "${TERRAFORM_VERSION}" '[$version]')
           fi
@@ -227,8 +244,9 @@ jobs:
       - name: Require TF_API_TOKEN for the private registry
         working-directory: ${{ matrix.root }}
         run: |
-          # Only module sources in the private registry need the token; URLs in comments or outputs don't.
-          if grep -rEqs --include='*.tf' 'source[[:space:]]*=[[:space:]]*"app\.terraform\.io/' . &&
+          # Only module sources in the private registry need the token; URLs in comments or outputs don't, hence
+          # the anchor: a commented-out source line doesn't count.
+          if grep -rEqs --include='*.tf' '^[[:space:]]*source[[:space:]]*=[[:space:]]*"app\.terraform\.io/' . &&
             [ -z "${TF_TOKEN_app_terraform_io}" ]; then
             echo "::error::${ROOT} uses the private registry; pass the secret TF_API_TOKEN"
             exit 1
