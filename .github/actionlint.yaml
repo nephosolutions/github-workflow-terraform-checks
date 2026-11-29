@@ -1,0 +1,11 @@
+---
+# SPDX-FileCopyrightText: 2026 NephoSolutions srl
+# SPDX-License-Identifier: Apache-2.0
+#
+# actionlint configuration: https://github.com/rhysd/actionlint/blob/main/docs/config.md
+self-hosted-runner:
+  # GitHub-hosted labels that actionlint 1.7.12 doesn't know yet. It reports them as unknown, which
+  # fails the required actionlint check. Remove each one once the actionlint version that
+  # github-action-actionlint pins knows it.
+  labels:
+    - ubuntu-26.04

@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 NephoSolutions srl
+# SPDX-License-Identifier: Apache-2.0
+#
+# https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+# The maintainers of the shared actions and workflows own everything. main requires a code owner's
+# approval of the last push; an App can't be a code owner, so a release App can't approve a pull
+# request.
+* @nephosolutions/github-actions-maintainers

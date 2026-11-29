@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 NephoSolutions srl
+# SPDX-License-Identifier: Apache-2.0
+#
+# REUSE specification (https://reuse.software): copyright and license of the files that don't
+# carry a comment header. The license text is in LICENSES/Apache-2.0.txt, where REUSE looks for
+# it; LICENSE at the root holds the same text for GitHub's license detection.
+version = 1
+
+[[annotations]]
+path = [
+  # Created by release-please with the first release, without a header.
+  "CHANGELOG.md",
+  "README.md",
+  ".github/pull_request_template.md",
+  "release-please-config.json",
+  ".release-please-manifest.json",
+]
+SPDX-FileCopyrightText = "2026 NephoSolutions srl"
+SPDX-License-Identifier = "Apache-2.0"

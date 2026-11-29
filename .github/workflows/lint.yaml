@@ -1,0 +1,64 @@
+---
+# SPDX-FileCopyrightText: 2026 NephoSolutions srl
+# SPDX-License-Identifier: Apache-2.0
+#
+# Lints the workflows (actionlint) and every YAML file (yamllint). Runs on every pull request,
+# with no paths filter: a required check that doesn't run blocks the pull request.
+#
+# The job names "actionlint" and "YAML Lint" are required status checks, set by
+# github-organization on github-actions-template and every repository generated from it. Don't
+# rename them here or there alone. github-actions-template is the canonical source of this file.
+#
+# Both jobs run a NephoSolutions action, pinned by SHA. The tools' versions and checksums live in
+# those actions; Dependabot proposes their releases here like any other action update, without
+# the cooldown (nephosolutions/* is excluded from it in dependabot.yml).
+name: Lint
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Reads .github/actionlint.yaml, which declares the ubuntu-26.04 label: without it, actionlint
+      # 1.7.12 reports the label as unknown and the check fails. actionlint checks the workflows in
+      # .github/workflows/, running shellcheck on their run: blocks. Of a local action they use
+      # (uses: ./…) it checks only the with: inputs, not the action's own steps or run: scripts;
+      # YAML Lint covers an action.yml's syntax. Needs curl, tar, sha256sum and shellcheck on the
+      # runner, so not in a container: job.
+      - name: Lint the workflows
+        uses: nephosolutions/github-action-actionlint@01f3c5a0676883d6665e41ffa707417312fea2cb # v1.0.0
+
+  yamllint:
+    name: YAML Lint
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Reads .yamllint. Errors fail the check; warnings appear as annotations only.
+      - name: Lint YAML
+        uses: nephosolutions/github-action-yamllint@ba4a4a768294ef7eeee832dad67108b0719d9108 # v1.0.0

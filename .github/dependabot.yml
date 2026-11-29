@@ -1,0 +1,38 @@
+---
+# SPDX-FileCopyrightText: 2026 NephoSolutions srl
+# SPDX-License-Identifier: Apache-2.0
+version: 2
+updates:
+  # The actions this repository uses. One grouped pull request a week; Dependabot updates the
+  # commit SHA pins and their version comments.
+  #
+  # directory: / covers the workflows in .github/workflows and an action.yml or action.yaml at the
+  # root (GitHub's Dependabot options reference). A composite action in a subdirectory needs its
+  # own entry under directories.
+  #
+  # The deps prefix makes release-please publish a patch release, so callers receive the update
+  # (security fixes in particular). A bump that touches only this repository's own CI workflows:
+  # - an action repository excludes .github from its releases (exclude-paths in
+  #   release-please-config.json), so the bump cuts no release;
+  # - a workflow repository ships from .github/workflows/, next to its CI, and accepts the
+  #   occasional patch release that changes nothing for callers. It ends there: shared workflows
+  #   never call another shared workflow, so no release loop follows (README.md, "Versions").
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: deps
+    # Proposes a release only once it is a week old. A compromised release is usually found and
+    # pulled within days, and SHA pinning doesn't protect against one: Dependabot would propose
+    # its SHA like any other. Security updates aren't delayed.
+    cooldown:
+      default-days: 7
+      # Our own actions and workflows are reviewed and released by us, so their releases arrive
+      # without waiting.
+      exclude:
+        - nephosolutions/*

@@ -1,0 +1,91 @@
+---
+# SPDX-FileCopyrightText: 2026 NephoSolutions srl
+# SPDX-License-Identifier: Apache-2.0
+#
+# Releases this repository: release-please keeps a release pull request open with the next
+# version and its changelog, worked out from the Conventional Commits since the last release.
+# Merging it tags vX.Y.Z and publishes the GitHub release, which callers then receive through
+# Dependabot. github-actions-template is the canonical source of this file.
+#
+# It runs as this repository's own release App, never with GITHUB_TOKEN:
+# - a pull request opened with GITHUB_TOKEN starts its workflows only once a maintainer approves
+#   them, so the release pull request's required checks would wait;
+# - the tags ruleset lets only org admins and that App create tags, so a tag pushed with
+#   GITHUB_TOKEN would be rejected anyway.
+# Until the App is set up, the job fails on every push to main with a pointer to what it needs:
+# https://github.com/nephosolutions/github-actions-template#release-app
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  # To re-run the release once the App is set up or its key rotated, without a push. The release
+  # environment only deploys from main, so a dispatch from another branch fails.
+  workflow_dispatch:
+
+# Never cancelling: a release cancelled between tag and GitHub release has to be repaired by hand.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  release-please:
+    name: Release Please
+    # Skipped on every template repository: a template has no release environment and is never
+    # released, or it would pass its CHANGELOG.md and manifest version on to every repository
+    # generated from it. If a payload ever lacked is_template, the job would run instead and fail
+    # visibly at the check step (no App, no key), rather than stop releases silently everywhere.
+    if: ${{ !github.event.repository.is_template }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    # The App's private key is a secret of the release environment, which github-organization
+    # limits to main (admins included): a workflow pushed to another branch can't mint an App
+    # token.
+    environment: release
+    # Everything goes through the API with the App's token; GITHUB_TOKEN needs nothing.
+    permissions: {}
+    steps:
+      # Only whether they're set reaches the shell, never the key itself.
+      - name: Check that the release App is set up
+        env:
+          HAS_CLIENT_ID: ${{ vars.RELEASE_PLEASE_CLIENT_ID != '' }}
+          HAS_PRIVATE_KEY: ${{ secrets.RELEASE_PLEASE_PRIVATE_KEY != '' }}
+          RUNBOOK: https://github.com/nephosolutions/github-actions-template#release-app
+        run: |
+          ok=true
+          if [ "$HAS_CLIENT_ID" != true ]; then
+            echo "::error title=Release App::The variable RELEASE_PLEASE_CLIENT_ID is empty. See ${RUNBOOK}"
+            ok=false
+          fi
+          if [ "$HAS_PRIVATE_KEY" != true ]; then
+            echo "::error title=Release App::The secret RELEASE_PLEASE_PRIVATE_KEY is empty. See ${RUNBOOK}"
+            ok=false
+          fi
+          "$ok"
+
+      - name: Create a GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_PLEASE_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}
+          # Without these, the token inherits every permission of the App's installation.
+          permission-contents: write
+          permission-pull-requests: write
+          # release-please labels its pull request (autorelease: pending / tagged).
+          permission-issues: write
+          # Deliberately no workflows permission: with it, a leaked token could add a workflow that
+          # grants itself any GITHUB_TOKEN scope, OIDC included. release-please doesn't need it to
+          # move its release branch onto a main whose workflows changed.
+
+      # Reads release-please-config.json and .release-please-manifest.json through the API, from
+      # the default branch; no checkout needed.
+      - name: Release Please
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json

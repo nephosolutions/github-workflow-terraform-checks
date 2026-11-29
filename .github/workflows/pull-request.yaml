@@ -1,0 +1,90 @@
+---
+# SPDX-FileCopyrightText: 2026 NephoSolutions srl
+# SPDX-License-Identifier: Apache-2.0
+#
+# Checks the pull request's title and description. Re-runs when either is edited.
+#
+# - The title must be a Conventional Commit. Pull requests are squash-merged, so it becomes the
+#   commit message on main, which release-please reads to work out the next version and the
+#   changelog; a title it can't parse is silently left out. GitHub's own 'Revert "…"' titles pass.
+# - The description must have a '## Why' and a '## What' section and say something beyond its
+#   headings and the template's comments. Pull requests opened by bots (Dependabot, the
+#   repository's release App) are exempt: they write their own descriptions. Their titles are
+#   still checked.
+#
+# The job name "Pull Request Check" is a required status check, set by github-organization on
+# github-actions-template and every repository generated from it. Don't rename it here or there
+# alone. github-actions-template is the canonical source of this file.
+name: Pull Request Check
+
+on:
+  pull_request:
+    branches:
+      - main
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  pull-request-check:
+    name: Pull Request Check
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    # Everything it reads is in the event payload; GITHUB_TOKEN needs nothing.
+    permissions: {}
+    env:
+      # Commit types the title may start with. They match the changelog sections of
+      # release-please-config.json.
+      TYPES: feat|fix|perf|deps|revert|docs|style|chore|refactor|test|build|ci
+      # Headings the description must have, matched case-insensitively at any heading level.
+      SECTIONS: Why|What
+      # Characters the description must have besides its headings, HTML comments and whitespace.
+      MIN_LENGTH: 30
+    steps:
+      - name: Check the title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          # <type>(<optional scope>)<optional !>: <description>; GitHub's own revert titles too.
+          pattern="^(${TYPES})(\([a-z0-9._/-]+\))?!?: [^[:space:]].*$"
+          if [[ "$TITLE" =~ $pattern || "$TITLE" =~ ^Revert\ \".+\"$ ]]; then
+            echo "Title: ${TITLE}"
+            exit 0
+          fi
+          echo "::error title=Pull request title::'${TITLE}' isn't a Conventional Commit."
+          echo "Write it as <type>(<scope>): <description>, e.g. 'fix(inputs): accept an empty path'."
+          echo "Types: ${TYPES//|/, }. Mark a breaking change with ! after the type or scope."
+          exit 1
+
+      # Matches every GitHub App and Dependabot without per-repository configuration: each
+      # repository's release App has its own login.
+      - name: Check the description
+        if: github.event.pull_request.user.type != 'Bot'
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          # Without the template's HTML comments (multi-line ones too) and carriage returns.
+          body="$(perl -0pe 's/<!--.*?-->//gs; s/\r//g' <<< "$BODY")"
+          failed=0
+
+          IFS='|' read -ra sections <<< "$SECTIONS"
+          for section in "${sections[@]}"; do
+            if ! grep -qiE "^#{1,6}[[:space:]]+${section}[[:space:]]*$" <<< "$body"; then
+              echo "::error title=Pull request description::The description has no '## ${section}' section."
+              failed=1
+            fi
+          done
+
+          # What's left besides headings and whitespace.
+          text="$(grep -vE '^[[:space:]]*#{1,6}[[:space:]]' <<< "$body" | tr -d '[:space:]')"
+          if [ "${#text}" -lt "$MIN_LENGTH" ]; then
+            echo "::error title=Pull request description::The description says almost nothing" \
+              "(${#text} characters besides headings and comments; at least ${MIN_LENGTH})."
+            failed=1
+          fi
+
+          if [ "$failed" -eq 1 ]; then
+            echo "Say why the change is needed and what it changes, for the reviewer and the history."
+            exit 1
+          fi
+          echo "The description has ${#text} characters of text and the sections ${SECTIONS//|/, }."

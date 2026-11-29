@@ -1,0 +1,27 @@
+---
+# SPDX-FileCopyrightText: 2026 NephoSolutions srl
+# SPDX-License-Identifier: Apache-2.0
+#
+# Shared with the other templates, which copy it from here. Exempts .github/workflows/ from
+# line-length.
+extends: relaxed
+
+rules:
+  # relaxed only warns on these; they must hold.
+  braces: {level: error}
+  brackets: {level: error}
+  colons: {level: error}
+  commas: {level: error}
+  empty-lines: {level: error}
+  hyphens: {level: error}
+  indentation: {level: error}
+  line-length:
+    max: 120
+    level: warning
+    allow-non-breakable-words: true
+    allow-non-breakable-inline-mappings: true
+    # Pinned uses: lines (owner/repo/…@<40-character SHA> # vX.Y.Z) don't fit; actionlint checks the workflows.
+    ignore: |
+      .github/workflows/
+  quoted-strings:
+    required: only-when-needed
