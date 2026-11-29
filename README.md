@@ -121,15 +121,17 @@ TFLint's rulesets and their versions stay in each caller's `.tflint.hcl`; this w
 
 ## Migrating
 
-### From tfc-organization's `terraform-checks.yaml`
+### From another reusable workflow with the same interface
 
-Same inputs, same secret, same check name. Replace the `uses:` line and grant the permission on the calling job:
+A calling job that already passes `roots`, `tflint_paths`, `terraform_version` and `TF_API_TOKEN` to a reusable
+workflow whose result job is named `Terraform Checks` keeps its inputs, secret and required check. Replace the `uses:`
+line and grant the permission on the calling job:
 
 ```diff
  jobs:
    terraform:
      name: Terraform
--    uses: nephosolutions/tfc-organization/.github/workflows/terraform-checks.yaml@<sha> # vX.Y.Z
+-    uses: <owner>/<repository>/.github/workflows/terraform-checks.yaml@<sha> # vX.Y.Z
 +    uses: nephosolutions/github-workflow-terraform-checks/.github/workflows/terraform-checks.yaml@<sha> # v1.0.0
 +    permissions:
 +      contents: read
@@ -139,14 +141,14 @@ Same inputs, same secret, same check name. Replace the `uses:` line and grant th
        TF_API_TOKEN: ${{ secrets.TF_API_TOKEN }}
 ```
 
-The required check stays `Terraform / Terraform Checks`. What changes: the jobs run on `ubuntu-26.04` instead of
-`ubuntu-latest`, and TFLint is the pinned `tflint_version`, verified by its checksum, instead of the latest release. A
-finding the newer TFLint would report appears when a release of this workflow updates the pin.
+The required check stays `Terraform / Terraform Checks`. The jobs run on `ubuntu-26.04`, and TFLint is the pinned
+`tflint_version`, verified by its checksum: a finding that a newer TFLint adds appears when a release of this workflow
+updates the pin.
 
-### From a copy of the checks in the workflow itself
+### From checks defined in the calling workflow
 
-Repositories that copied the jobs (`fmt`, `validate`, `tflint` and a `result` job named `Terraform Checks`, as in the
-module template) replace them with one calling job, as in [Usage](#usage). The required check's name changes from
+Repositories that define the jobs themselves (for example `fmt`, `validate`, `tflint` and a result job named
+`Terraform Checks`) replace them with one calling job, as in [Usage](#usage). The required check's name changes from
 `Terraform Checks` to `<calling job name> / Terraform Checks`: change it in the repository's ruleset or branch
 protection in the same step, or the pull request waits for a check that no longer runs.
 
