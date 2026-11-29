@@ -12,9 +12,9 @@
 #   repository's release App) are exempt: they write their own descriptions. Their titles are
 #   still checked.
 #
-# The job name "Pull Request Check" is a required status check, set by github-organization on
-# github-actions-template and every repository generated from it. Don't rename it here or there
-# alone. github-actions-template is the canonical source of this file.
+# The job name "Pull Request Check" is a required status check, set in the organization's
+# repository settings (managed as code) on github-actions-template and every repository generated
+# from it. Don't rename it here or there alone. github-actions-template is the canonical source of this file.
 name: Pull Request Check
 
 on:

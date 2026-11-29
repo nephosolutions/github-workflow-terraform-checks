@@ -41,9 +41,8 @@ jobs:
     if: ${{ !github.event.repository.is_template }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
-    # The App's private key is a secret of the release environment, which github-organization
-    # limits to main (admins included): a workflow pushed to another branch can't mint an App
-    # token.
+    # The App's private key is a secret of the release environment, which only main may deploy
+    # from (admins included): a workflow pushed to another branch can't mint an App token.
     environment: release
     # Everything goes through the API with the App's token; GITHUB_TOKEN needs nothing.
     permissions: {}

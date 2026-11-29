@@ -15,8 +15,9 @@
 #   private registry guard needs the token only for real private sources, TFLint installs the plugins of a
 #   .tflint.hcl that lives only in the lint path, and terraform validate rejects tests/invalid.
 #
-# Required checks: "Roots / Terraform Checks", "Module / Terraform Checks" and "Failure cases". They are the job names
-# (the called job's after a slash), so rename a job here and in github-organization's manifest together.
+# Required checks: "Roots / Terraform Checks", "Module / Terraform Checks" and "Failure cases", set in the
+# organization's repository settings (managed as code). They are the job names (the called job's after a slash), so
+# rename a job there first.
 #
 # tests/invalid is a root of no reusable workflow call, but terraform fmt -recursive of the other jobs covers it, so
 # it stays formatted. Running the workflow from ./ is no release loop: it calls itself, not another shared workflow.
