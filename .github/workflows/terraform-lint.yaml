@@ -1,0 +1,245 @@
+---
+# SPDX-FileCopyrightText: 2026 NephoSolutions srl
+# SPDX-License-Identifier: Apache-2.0
+#
+# Terraform Lint: terraform fmt and TFLint, the static checks that run on any Terraform code. It runs no terraform
+# init, needs no secret and knows nothing about providers; terraform-validate.yaml runs init, validate and test.
+# Usage and the interface are in README.md.
+#
+# By default it lints the whole repository: tflint --recursive from the repository root, with the repository's
+# .tflint.hcl. Callers pin this workflow by commit SHA and let their dependency update bot propose updates.
+#
+# Enforced here: an explicitly passed tflint path must exist. The job name "Terraform Lint" is part of the interface:
+# callers require the check "<calling job's name> / Terraform Lint", e.g. "Lint / Terraform Lint". Nothing is retried:
+# when a download fails because a service is down (e.g. a 504 from github.com), re-run the failed jobs once the service
+# is back.
+name: Terraform Lint
+
+on:
+  workflow_call:
+    inputs:
+      terraform_version:
+        description: The Terraform version terraform fmt runs with, e.g. 1.17.2.
+        type: string
+        required: true
+      tflint_paths:
+        description: >-
+          JSON list of directories to lint, relative to the repository root. An entry that isn't an existing
+          directory is expanded as a bash glob (with **), and each entry must match at least one directory. '[]'
+          lints nothing.
+        type: string
+        default: '["."]'
+      tflint_recursive:
+        description: >-
+          Lint each tflint path with tflint --recursive, which covers every module below it in one job. With false,
+          each path is linted on its own.
+        type: boolean
+        default: true
+      tflint_version:
+        description: >-
+          The TFLint version, e.g. v0.66.0. Pinned, never "latest". Changing it requires tflint_checksums to match.
+        type: string
+        default: v0.66.0
+      tflint_checksums:
+        description: >-
+          Newline-separated SHA-256 checksums that tflint_linux_amd64.zip of tflint_version must match (the release's
+          checksums.txt). The default belongs to the default tflint_version. Empty skips the verification.
+        type: string
+        default: 22be11cadc25cd02401e94c0ccc91aa63467debb8485c2a755d98f4c0a9d1e2e
+
+permissions: {}
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tflint_paths: ${{ steps.lists.outputs.tflint_paths }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Expand the inputs
+        id: lists
+        env:
+          TFLINT_PATHS: ${{ inputs.tflint_paths }}
+          TERRAFORM_VERSION: ${{ inputs.terraform_version }}
+          RECURSIVE: ${{ inputs.tflint_recursive }}
+        run: |
+          set -euo pipefail
+          shopt -s globstar
+
+          # Required, but an unset variable in the caller passes as an empty string, and setup-terraform would then
+          # pick a version on its own.
+          if [ -z "${TERRAFORM_VERSION//[[:space:]]/}" ]; then
+            echo "::error::terraform_version must not be empty, e.g. 1.17.2"
+            exit 1
+          fi
+
+          # Fails here, not by linting nothing: tflint_paths must be exactly one JSON list of relative paths inside
+          # the repository (not empty, no leading /, no ..). -s reads the whole input, so two lists in a row don't
+          # pass as the last one. Entries are read line by line, so a path may contain spaces and isn't word-split.
+          if ! jq -es 'length == 1 and (.[0] | type == "array" and all(
+                type == "string" and length > 0 and (startswith("/") | not) and (split("/") | index("..") | not)))' \
+              <<< "${TFLINT_PATHS}" > /dev/null 2>&1; then
+            echo "::error::tflint_paths must be a JSON list of relative paths in the repository, e.g. '[\".\"]'," \
+              "not: ${TFLINT_PATHS}"
+            exit 1
+          fi
+
+          # Each entry must match at least one directory. An existing directory is taken as it is, even with [, * or
+          # ? in its name; anything else is expanded as a bash glob (with **).
+          paths=()
+          while IFS= read -r pattern; do
+            if [ -d "${pattern}" ]; then
+              paths+=("${pattern}")
+              continue
+            fi
+            matches=0
+            while IFS= read -r path; do
+              if [ -d "${path}" ]; then
+                paths+=("${path}")
+                matches=$((matches + 1))
+              fi
+            done < <(compgen -G "${pattern}" || true)
+            if [ "${matches}" -eq 0 ]; then
+              echo "::error::tflint path '${pattern}' matches no directory"
+              exit 1
+            fi
+          done < <(jq -r '.[]' <<< "${TFLINT_PATHS}")
+
+          # One spelling per path: no repeated slashes, no ./ segments, no trailing slash or /., so "terraform/",
+          # "./terraform", ".//terraform" and "terraform/./" are all "terraform", and "./" is ".".
+          normalise='def norm: gsub("/+"; "/") | gsub("/(\\./)+"; "/") | sub("/\\.$"; "") | sub("/$"; "")
+            | sub("^(\\./)+"; "") | if . == "" then "." else . end;'
+
+          # With tflint_recursive, a path below another one (or below ".") is dropped: tflint --recursive on the
+          # outer path lints it already, and would otherwise report its findings twice.
+          tflint_paths=$(jq -cn --argjson recursive "${RECURSIVE}" "${normalise}"'
+            $ARGS.positional | map(norm) | unique
+            | if $recursive then
+                . as $all
+                | map(select(. as $path
+                    | any($all[]; . as $outer
+                        | $outer != $path and ($outer == "." or ($path | startswith($outer + "/"))))
+                    | not))
+              else . end' --args "${paths[@]}")
+
+          echo "tflint_paths=${tflint_paths}" >> "${GITHUB_OUTPUT}"
+
+  fmt:
+    name: Terraform fmt
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Check that the Terraform code is formatted
+        run: terraform fmt -check -diff -recursive
+
+  tflint:
+    name: TFLint ${{ matrix.path }}
+    needs: prepare
+    if: needs.prepare.outputs.tflint_paths != '[]'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        path: ${{ fromJSON(needs.prepare.outputs.tflint_paths) }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The plugins (rulesets) and their versions are set in the caller's .tflint.hcl files; the cache follows them.
+      - name: Cache the plugins
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.tflint.d/plugins
+          key: tflint-${{ runner.os }}-${{ hashFiles('**/.tflint.hcl') }}
+
+      # A pinned version and its checksum, never "latest": every run lints with the binary that was reviewed, and a
+      # broken or compromised TFLint release reaches callers only through a release of this workflow.
+      - name: Set up TFLint
+        uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: ${{ inputs.tflint_version }}
+          checksums: ${{ inputs.tflint_checksums }}
+
+      # Init and lint run in the lint path with the same configuration: the repository's .tflint.hcl if there is one,
+      # otherwise the lint path's own (with --recursive, each directory's own). So init installs the plugins that
+      # the lint step's configuration names, wherever it lives.
+      - name: tflint --init
+        env:
+          # https://github.com/terraform-linters/tflint/blob/master/docs/user-guide/plugins.md#avoiding-rate-limiting
+          GITHUB_TOKEN: ${{ github.token }}
+          LINT_PATH: ${{ matrix.path }}
+          RECURSIVE: ${{ inputs.tflint_recursive }}
+        run: |
+          config=()
+          if [ -f .tflint.hcl ]; then
+            config=(--config "${GITHUB_WORKSPACE}/.tflint.hcl")
+          fi
+          cd "${LINT_PATH}"
+          if [ "${RECURSIVE}" = true ]; then
+            tflint --init --recursive "${config[@]}"
+          else
+            tflint --init "${config[@]}"
+          fi
+
+      # No terraform init runs here, so TFLint evaluates local module calls only (its default call_module_type).
+      - name: tflint
+        env:
+          LINT_PATH: ${{ matrix.path }}
+          RECURSIVE: ${{ inputs.tflint_recursive }}
+        run: |
+          config=()
+          if [ -f .tflint.hcl ]; then
+            config=(--config "${GITHUB_WORKSPACE}/.tflint.hcl")
+          fi
+          cd "${LINT_PATH}"
+          if [ "${RECURSIVE}" = true ]; then
+            # --recursive lints every directory below the current one that holds .tf files.
+            tflint --recursive "${config[@]}" -f compact
+          else
+            tflint "${config[@]}" -f compact
+          fi
+
+  # The one required check: it fails unless every job above succeeded or was skipped because it had nothing to do.
+  result:
+    name: Terraform Lint
+    needs: [prepare, fmt, tflint]
+    if: always()
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Fail unless every check succeeded
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        env:
+          PREPARE: ${{ needs.prepare.result }}
+          FMT: ${{ needs.fmt.result }}
+          TFLINT: ${{ needs.tflint.result }}
+        run: |
+          echo "::error::prepare: ${PREPARE}, fmt: ${FMT}, tflint: ${TFLINT}"
+          exit 1
