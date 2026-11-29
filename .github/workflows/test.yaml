@@ -12,8 +12,9 @@
 # - Failure cases: what must fail, tested without failing a job. A job that calls a reusable workflow can't use
 #   continue-on-error, so this job runs the shipped workflow's own scripts, read from terraform-checks.yaml, and
 #   asserts their results: Prepare rejects malformed inputs with an error and expands valid ones as documented, the
-#   private registry guard needs the token only for real private sources, TFLint installs the plugins of a
-#   .tflint.hcl that lives only in the lint path, and terraform validate rejects tests/invalid.
+#   private registry guard needs the token only for real private sources, validate_env reaches terraform validate,
+#   TFLint installs the plugins of a .tflint.hcl that lives only in the lint path, and terraform validate rejects
+#   tests/invalid.
 #
 # Required checks: "Roots / Terraform Checks", "Module / Terraform Checks" and "Failure cases", set in the
 # organization's repository settings (managed as code). They are the job names (the called job's after a slash), so
@@ -88,6 +89,8 @@ jobs:
           yq -e '.jobs.prepare.steps[] | select(.id == "lists") | .run' "${WORKFLOW}" > "${RUNNER_TEMP}/prepare.sh"
           yq -e '.jobs.validate.steps[] | select(.name == "Require TF_API_TOKEN for the private registry") | .run' \
             "${WORKFLOW}" > "${RUNNER_TEMP}/guard.sh"
+          yq -e '.jobs.validate.steps[] | select(.name == "terraform validate") | .run' "${WORKFLOW}" \
+            > "${RUNNER_TEMP}/validate.sh"
           yq -e '.jobs.tflint.steps[] | select(.name == "tflint --init") | .run' "${WORKFLOW}" > "${RUNNER_TEMP}/tflint-init.sh"
           yq -e '.jobs.tflint.steps[] | select(.name == "tflint") | .run' "${WORKFLOW}" > "${RUNNER_TEMP}/tflint.sh"
           # tflint_checksums may hold several lines, hence the delimiter form.
@@ -118,7 +121,7 @@ jobs:
           run_prepare() {
             local outputs_file
             outputs_file=$(mktemp)
-            log=$(env ROOTS='[]' TFLINT_PATHS= RECURSIVE=false TERRAFORM_VERSION=1.17.2 TERRAFORM_VERSIONS= \
+            log=$(env ROOTS='[]' TFLINT_PATHS= RECURSIVE=false TERRAFORM_VERSION=1.17.2 TERRAFORM_VERSIONS= VALIDATE_ENV= \
               GITHUB_OUTPUT="${outputs_file}" "$@" bash --noprofile --norc -e -o pipefail "${prepare}" 2>&1)
             rc=$?
             outputs=$(cat "${outputs_file}")
@@ -172,6 +175,18 @@ jobs:
           must_fail "terraform_versions must be a non-empty JSON list" TERRAFORM_VERSIONS='["1.17.2"'
           must_fail "terraform_versions must be a non-empty JSON list" TERRAFORM_VERSIONS='[]'
           must_fail "terraform_version must not be empty" TERRAFORM_VERSION=''
+          must_fail "validate_env line 2 must be NAME=value" VALIDATE_ENV=$'EXAMPLE_ID=0\nnot a pair'
+          must_fail "validate_env line 1 must be NAME=value" VALIDATE_ENV='1EXAMPLE=0'
+          must_output 'roots=[]' VALIDATE_ENV=$'EXAMPLE_ID=0\n\nEXAMPLE_FILE=a=b c\r\n'
+
+          # An error about validate_env never shows the line's content, which might hold a value.
+          run_prepare VALIDATE_ENV='EXAMPLE do-not-print-this'
+          if grep -q -F "do-not-print-this" <<< "${log}"; then
+            echo "::error::Prepare printed the content of a malformed validate_env line."
+            failed=1
+          else
+            echo "ok: a malformed validate_env line isn't printed"
+          fi
           must_fail "terraform_versions must be a non-empty JSON list" TERRAFORM_VERSIONS='[""]'
           must_fail "terraform_versions must be a non-empty JSON list" TERRAFORM_VERSIONS='["1.17.2"] ["1.7.0"]'
 
@@ -236,6 +251,28 @@ jobs:
           check "a private source fails without a token" 1 "${private}" "" "uses the private registry; pass the secret"
           check "a private source passes with a token" 0 "${private}" "placeholder"
           exit "${failed}"
+
+      # A stand-in terraform records the environment the workflow's validate script gives it.
+      - name: validate_env reaches terraform validate
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/stub"
+          # Prints only the two variables, so VALIDATE_ENV's own raw lines can't satisfy the check.
+          cat > "${RUNNER_TEMP}/stub/terraform" <<'STUB'
+          #!/usr/bin/env bash
+          printf 'EXAMPLE_ID=%s\nEXAMPLE_FILE=%s\n' "${EXAMPLE_ID-unset}" "${EXAMPLE_FILE-unset}" \
+            > "${RUNNER_TEMP}/validate-env"
+          STUB
+          chmod +x "${RUNNER_TEMP}/stub/terraform"
+          PATH="${RUNNER_TEMP}/stub:${PATH}" VALIDATE_ENV=$'EXAMPLE_ID=0\n\nEXAMPLE_FILE=a=b c\r\n' \
+            bash --noprofile --norc -e -o pipefail "${RUNNER_TEMP}/validate.sh"
+          for want in "EXAMPLE_ID=0" "EXAMPLE_FILE=a=b c"; do
+            if ! grep -q -F -x -- "${want}" "${RUNNER_TEMP}/validate-env"; then
+              echo "::error::terraform validate didn't get ${want} from validate_env."
+              exit 1
+            fi
+          done
+          echo "ok: validate_env reaches terraform validate"
 
       - name: Set up TFLint
         uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2

@@ -14,11 +14,9 @@
 # Callers pin this workflow by commit SHA, let their dependency update bot propose updates, and pass only TF_API_TOKEN,
 # never `secrets: inherit`.
 #
-# terraform validate (only that step) gets placeholders for provider arguments that only the platform running plans
-# sets: GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID and GITHUB_APP_PEM_FILE, which the GitHub provider's empty
-# `app_auth {}` requires (it fails closed there instead of going anonymous). validate configures no provider and calls
-# no API, and the platform never sees them. terraform test doesn't get them: the GitHub provider reads these env vars even
-# without `app_auth`, so a test that plans with the real provider would try App auth with them.
+# The workflow knows nothing about any provider. Code whose provider configuration needs values during validation
+# that only the platform running plans sets (placeholders, never credentials) passes them in validate_env; they reach
+# terraform validate only, not terraform test.
 #
 # Enforced here: an explicitly passed root or tflint path must exist, and a root that uses the private registry fails
 # without TF_API_TOKEN (best-effort, see that step). The job name "Terraform Checks" is part of the interface: callers require the check
@@ -59,6 +57,14 @@ on:
         description: >-
           JSON list of Terraform versions to init, validate and test each root with, e.g. '["1.17.2", "1.7.0"]' for a
           module that supports older versions than the current one. Empty: terraform_version only.
+        type: string
+        default: ""
+      validate_env:
+        description: >-
+          Environment variables for terraform validate only, as NAME=value lines (blank lines are ignored): non-secret
+          placeholders for provider arguments that the code's provider configuration requires during validation but
+          only the platform running plans sets, e.g. "GITHUB_APP_ID=0". Not passed to terraform test. Never put
+          secrets here: inputs are not masked.
         type: string
         default: ""
       tflint_version:
@@ -106,6 +112,7 @@ jobs:
           TERRAFORM_VERSION: ${{ inputs.terraform_version }}
           TERRAFORM_VERSIONS: ${{ inputs.terraform_versions }}
           RECURSIVE: ${{ inputs.tflint_recursive }}
+          VALIDATE_ENV: ${{ inputs.validate_env }}
         run: |
           set -euo pipefail
           shopt -s globstar
@@ -135,6 +142,20 @@ jobs:
             echo "::error::terraform_version must not be empty, e.g. 1.17.2"
             exit 1
           fi
+
+          # validate_env: NAME=value lines, blank lines ignored. Errors name the line number, never the content.
+          line_number=0
+          while IFS= read -r line; do
+            line_number=$((line_number + 1))
+            line=${line%$'\r'}
+            if [ -z "${line//[[:space:]]/}" ]; then
+              continue
+            fi
+            if [[ ! "${line}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+              echo "::error::validate_env line ${line_number} must be NAME=value, e.g. EXAMPLE_ID=0"
+              exit 1
+            fi
+          done <<< "${VALIDATE_ENV}"
 
           require_paths roots "${ROOTS}"
           roots=$(jq -c "${normalise}"' map(norm) | unique' <<< "${ROOTS}")
@@ -290,12 +311,17 @@ jobs:
       - name: terraform validate
         working-directory: ${{ matrix.root }}
         env:
-          # Placeholders, never credentials, for this step only: validate checks that the GitHub provider's
-          # `app_auth {}` arguments exist and configures no provider. Not for terraform test, which may.
-          GITHUB_APP_ID: "0"
-          GITHUB_APP_INSTALLATION_ID: "0"
-          GITHUB_APP_PEM_FILE: placeholder
-        run: terraform validate
+          # The caller's NAME=value lines, checked by Prepare, for this step only: terraform test doesn't get them,
+          # because a provider that reads them there would act on placeholders.
+          VALIDATE_ENV: ${{ inputs.validate_env }}
+        run: |
+          while IFS= read -r line; do
+            line=${line%$'\r'}
+            if [ -n "${line//[[:space:]]/}" ]; then
+              export "${line%%=*}=${line#*=}"
+            fi
+          done <<< "${VALIDATE_ENV}"
+          terraform validate
 
       - name: terraform test
         working-directory: ${{ matrix.root }}
