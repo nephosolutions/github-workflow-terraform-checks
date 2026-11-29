@@ -101,7 +101,7 @@ jobs:
             "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=latest&per_page=100" \
             --jq '.jobs[] | select(.name | startswith("Invalid / ")) |
               (.name + ": " + (.conclusion // "none")),
-              (.name as $job | .steps[] | $job + " > " + .name + ": " + (.conclusion // "none"))')
+              (.name + " > " + (.steps[] | .name + ": " + (.conclusion // "none")))')
           echo "${actual}"
 
           failed=0

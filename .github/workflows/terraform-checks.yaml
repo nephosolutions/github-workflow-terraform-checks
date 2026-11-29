@@ -30,14 +30,16 @@ on:
     inputs:
       roots:
         description: >-
-          JSON list of the root modules to init, validate and test. Explicit, no discovery; may be empty.
+          JSON list of the root modules to init, validate and test. Explicit directories, no discovery or globs; may
+          be empty.
           terraform fmt covers the whole repository either way. A module repository passes '["."]'.
         type: string
         default: '["terraform"]'
       tflint_paths:
         description: >-
           JSON list of directories to lint, each with the repository's .tflint.hcl; bash globs (with **) are
-          expanded. Empty: the roots and terraform/modules/* (if it exists). '[]' lints nothing.
+          expanded, and each entry must match at least one directory. Empty: the roots and terraform/modules/* (if it
+          exists). '[]' lints nothing.
         type: string
         default: ""
       tflint_recursive:
@@ -105,26 +107,54 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s globstar
-          roots=$(jq -c . <<< "${ROOTS}")
-          for root in $(jq -r '.[]' <<< "${roots}"); do
-            [ -d "${root}" ] || { echo "::error::root ${root} is not a directory"; exit 1; }
-          done
 
+          # Fails here, not with a confusing error later or, worse, by linting nothing: every list input must be a
+          # JSON list of strings. Entries are read line by line, so a path may contain spaces and isn't globbed.
+          require_list() {
+            if ! jq -e 'type == "array" and all(type == "string")' <<< "$2" > /dev/null 2>&1; then
+              echo "::error::$1 must be a JSON list of strings, e.g. '[\"terraform\"]', not: $2"
+              exit 1
+            fi
+          }
+
+          require_list roots "${ROOTS}"
+          roots=$(jq -c . <<< "${ROOTS}")
+          while IFS= read -r root; do
+            if [ ! -d "${root}" ]; then
+              echo "::error::root '${root}' is not a directory"
+              exit 1
+            fi
+          done < <(jq -r '.[]' <<< "${roots}")
+
+          paths=()
           if [ -n "${TFLINT_PATHS}" ]; then
-            # Explicit paths must exist.
-            tflint_paths=$(
-              for pattern in $(jq -r '.[]' <<< "${TFLINT_PATHS}"); do
-                compgen -G "${pattern}" || { echo "::error::tflint path ${pattern} matches nothing" >&2; exit 1; }
-              done |
-                while read -r path; do if [ -d "${path}" ]; then echo "${path}"; fi; done | jq -R . | jq -cs 'unique'
-            )
+            # Explicit paths: each one must match at least one directory. Bash globs (with **) are expanded.
+            require_list tflint_paths "${TFLINT_PATHS}"
+            while IFS= read -r pattern; do
+              matches=0
+              while IFS= read -r path; do
+                if [ -d "${path}" ]; then
+                  paths+=("${path}")
+                  matches=$((matches + 1))
+                fi
+              done < <(compgen -G "${pattern}" || true)
+              if [ "${matches}" -eq 0 ]; then
+                echo "::error::tflint path '${pattern}' matches no directory"
+                exit 1
+              fi
+            done < <(jq -r '.[]' <<< "${TFLINT_PATHS}")
           else
             # Default: the roots, plus the local modules if there are any.
-            tflint_paths=$(
-              { jq -r '.[]' <<< "${roots}"; compgen -G 'terraform/modules/*' || true; } |
-                while read -r path; do if [ -d "${path}" ]; then echo "${path}"; fi; done | jq -R . | jq -cs 'unique'
-            )
+            while IFS= read -r root; do
+              paths+=("${root}")
+            done < <(jq -r '.[]' <<< "${roots}")
+            for path in terraform/modules/*; do
+              if [ -d "${path}" ]; then
+                paths+=("${path}")
+              fi
+            done
           fi
+          tflint_paths=$(jq -cn '$ARGS.positional | unique' --args "${paths[@]}")
 
           if [ -n "${TERRAFORM_VERSIONS}" ]; then
             terraform_versions=$(jq -c . <<< "${TERRAFORM_VERSIONS}")
@@ -221,7 +251,10 @@ jobs:
       - name: terraform test
         working-directory: ${{ matrix.root }}
         run: |
-          if compgen -G '*.tftest.hcl' > /dev/null || compgen -G 'tests/*.tftest.hcl' > /dev/null; then
+          # Where terraform test looks by default: the root and tests/, in HCL or JSON syntax.
+          shopt -s nullglob
+          tests=(*.tftest.hcl *.tftest.json tests/*.tftest.hcl tests/*.tftest.json)
+          if [ "${#tests[@]}" -gt 0 ]; then
             terraform test
           else
             echo "No tests in ${ROOT}"
