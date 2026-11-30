@@ -317,7 +317,7 @@ jobs:
           expect "${RUNNER_TEMP}/stub-init" "TF_TOKEN_tfe_example__corp_com=token-value" "TF_TOKEN_app_terraform_io=unset"
           echo "ok: terraform init gets TF_API_TOKEN as TF_TOKEN_<hostname>"
 
-          STUB_VARIABLES="TF_TOKEN_app_terraform_io" TF_API_TOKEN= REGISTRY_HOSTNAME=app.terraform.io \
+          STUB_VARIABLES="TF_TOKEN_app_terraform_io" TF_API_TOKEN='' REGISTRY_HOSTNAME=app.terraform.io \
             bash --noprofile --norc -e -o pipefail "${RUNNER_TEMP}/init.sh"
           expect "${RUNNER_TEMP}/stub-init" "TF_TOKEN_app_terraform_io=unset"
           echo "ok: without TF_API_TOKEN, terraform init gets no token variable"
