@@ -5,9 +5,9 @@
 # Lints the workflows (actionlint) and every YAML file (yamllint). Runs on every pull request,
 # with no paths filter: a required check that doesn't run blocks the pull request.
 #
-# The job names "actionlint" and "YAML Lint" are required status checks, set by
-# github-organization on github-actions-template and every repository generated from it. Don't
-# rename them here or there alone. github-actions-template is the canonical source of this file.
+# The job names "actionlint" and "YAML Lint" are required status checks, set in the organization's
+# repository settings (managed as code) on github-actions-template and every repository generated
+# from it. Don't rename them here or there alone. github-actions-template is the canonical source of this file.
 #
 # Both jobs run a NephoSolutions action, pinned by SHA. The tools' versions and checksums live in
 # those actions; Dependabot proposes their releases here like any other action update, without

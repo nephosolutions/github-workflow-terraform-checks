@@ -1,0 +1,376 @@
+---
+# SPDX-FileCopyrightText: 2026 NephoSolutions srl
+# SPDX-License-Identifier: Apache-2.0
+#
+# Tests terraform-lint.yaml and terraform-validate.yaml from the pull request under review. Runs on every pull request,
+# with no paths filter: a required check that doesn't run blocks the pull request. Every job is meant to succeed; none
+# fails by design.
+#
+# - Lint: terraform-lint.yaml on the fixtures, tflint paths given as a glob, each path on its own.
+# - Roots: terraform-validate.yaml in roots mode on tests/root (a provider from the public registry, a local module,
+#   a terraform test, a cloud block that init -backend=false skips).
+# - Module: terraform-validate.yaml in module mode on tests/module and its example, with two Terraform versions.
+# - Failure cases: what must fail, tested without failing a job. A job that calls a reusable workflow can't use
+#   continue-on-error, so this job runs the shipped workflows' own scripts, read from the workflow files, and asserts
+#   their results: both Prepare steps reject malformed inputs with an error and expand valid ones as documented, the
+#   private registry check needs the token only for real private sources (also on another registry host), terraform
+#   init gets the token as TF_TOKEN_<hostname>, validate_env reaches terraform validate, TFLint recursive installs and
+#   uses the plugins of a .tflint.hcl that lives only in the lint path, and terraform validate rejects tests/invalid.
+#
+# Required checks: "Lint / Terraform Lint", "Roots / Terraform Validate", "Module / Terraform Validate" and "Failure
+# cases", set in the organization's repository settings (managed as code). They are the job names (the called job's
+# after a slash), so rename a job there first.
+#
+# tests/invalid is in no reusable workflow call, but terraform fmt -recursive of the Lint job covers it, so it stays
+# formatted. Running the workflows from ./ is no release loop: this repository calls itself, not another shared
+# workflow.
+name: Test
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    uses: ./.github/workflows/terraform-lint.yaml
+    permissions:
+      contents: read
+    with:
+      terraform_version: 1.17.2
+      # Not the default ".": tests/invalid is meant to be broken. Recursive linting runs in Failure cases.
+      tflint_paths: '["tests/root", "tests/root/modules/*", "tests/module", "tests/module/examples/*"]'
+      tflint_recursive: false
+
+  roots:
+    name: Roots
+    uses: ./.github/workflows/terraform-validate.yaml
+    permissions:
+      contents: read
+    with:
+      roots: '["tests/root"]'
+      terraform_version: 1.17.2
+
+  module:
+    name: Module
+    uses: ./.github/workflows/terraform-validate.yaml
+    permissions:
+      contents: read
+    with:
+      # The module and its example: validating the example catches a module change that breaks its callers.
+      roots: '["tests/module", "tests/module/examples/basic"]'
+      terraform_version: 1.17.2
+      # The current version, and the oldest one the fixture supports (required_version >= 1.7.0).
+      terraform_versions: '["1.17.2", "1.7.0"]'
+
+  failure-cases:
+    name: Failure cases
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+
+      # The scripts take their inputs from env, never from ${{ }} expressions, so they run here as they run in the
+      # workflows, with the runner's shell options (bash --noprofile --norc -e -o pipefail). yq is preinstalled on the
+      # runner image.
+      - name: Read the scripts from the shipped workflows
+        id: workflow
+        env:
+          LINT: .github/workflows/terraform-lint.yaml
+          VALIDATE: .github/workflows/terraform-validate.yaml
+        run: |
+          set -euo pipefail
+          yq -e '.jobs.prepare.steps[] | select(.id == "lists") | .run' "${LINT}" > "${RUNNER_TEMP}/lint-prepare.sh"
+          yq -e '.jobs.tflint.steps[] | select(.name == "tflint --init") | .run' "${LINT}" > "${RUNNER_TEMP}/tflint-init.sh"
+          yq -e '.jobs.tflint.steps[] | select(.name == "tflint") | .run' "${LINT}" > "${RUNNER_TEMP}/tflint.sh"
+          yq -e '.jobs.prepare.steps[] | select(.id == "lists") | .run' "${VALIDATE}" > "${RUNNER_TEMP}/validate-prepare.sh"
+          yq -e '.jobs.validate.steps[] | select(.name == "Require TF_API_TOKEN for the private registry") | .run' \
+            "${VALIDATE}" > "${RUNNER_TEMP}/guard.sh"
+          yq -e '.jobs.validate.steps[] | select(.name == "terraform init (without backend)") | .run' "${VALIDATE}" \
+            > "${RUNNER_TEMP}/init.sh"
+          yq -e '.jobs.validate.steps[] | select(.name == "terraform validate") | .run' "${VALIDATE}" \
+            > "${RUNNER_TEMP}/validate.sh"
+          # tflint_checksums may hold several lines, hence the delimiter form.
+          {
+            echo "tflint_version=$(yq -e '.on.workflow_call.inputs.tflint_version.default' "${LINT}")"
+            echo "tflint_checksums<<CHECKSUMS"
+            yq -e '.on.workflow_call.inputs.tflint_checksums.default' "${LINT}"
+            echo "CHECKSUMS"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Both Prepare steps reject malformed inputs and expand valid ones
+        run: |
+          # The exit codes are what is tested, so a failing command must not end the step (GitHub runs bash -e).
+          set +e -uo pipefail
+          failed=0
+
+          # Prints a command's output indented under the error it belongs to; nothing if it is empty.
+          indent() {
+            local line
+            [ -n "$1" ] || return 0
+            while IFS= read -r line; do
+              printf '  | %s\n' "${line}"
+            done <<< "$1"
+          }
+
+          # run_prepare <lint|validate> <inputs…>: runs that workflow's Prepare with the given inputs (NAME=value) and
+          # the defaults for the others; sets rc, log and outputs.
+          run_prepare() {
+            local which=$1 outputs_file
+            shift
+            outputs_file=$(mktemp)
+            log=$(env TERRAFORM_VERSION=1.17.2 TFLINT_PATHS='["."]' RECURSIVE=true ROOTS='[]' TERRAFORM_VERSIONS= \
+              VALIDATE_ENV= REGISTRY_HOSTNAME=app.terraform.io GITHUB_OUTPUT="${outputs_file}" "$@" \
+              bash --noprofile --norc -e -o pipefail "${RUNNER_TEMP}/${which}-prepare.sh" 2>&1)
+            rc=$?
+            outputs=$(cat "${outputs_file}")
+          }
+
+          # must_fail <lint|validate> <text of the error> <inputs…>: Prepare exits 1 with an ::error:: with the text.
+          must_fail() {
+            local which=$1 want=$2
+            shift 2
+            run_prepare "${which}" "$@"
+            if [ "${rc}" -eq 1 ] && grep -q -F -- "::error::${want}" <<< "${log}"; then
+              echo "ok: ${which} $* fails with: ${want}"
+            else
+              echo "::error::${which} Prepare with $* should fail with '${want}', but exited ${rc}."
+              indent "${log}"
+              indent "${outputs}"
+              failed=1
+            fi
+          }
+
+          # must_output <lint|validate> <output line> <inputs…>: Prepare succeeds and writes exactly this output line.
+          must_output() {
+            local which=$1 want=$2
+            shift 2
+            run_prepare "${which}" "$@"
+            if [ "${rc}" -eq 0 ] && grep -q -F -x -- "${want}" <<< "${outputs}"; then
+              echo "ok: ${which} $* gives ${want}"
+            else
+              echo "::error::${which} Prepare with $* should give '${want}', but exited ${rc}."
+              indent "${log}"
+              indent "${outputs}"
+              failed=1
+            fi
+          }
+
+          paths="must be a JSON list of relative paths in the repository"
+
+          # terraform-lint.yaml
+          must_fail lint "terraform_version must not be empty" TERRAFORM_VERSION=''
+          must_fail lint "tflint_paths ${paths}" TFLINT_PATHS='tests/root'
+          must_fail lint "tflint_paths ${paths}" TFLINT_PATHS='["tests/root",]'
+          must_fail lint "tflint_paths ${paths}" TFLINT_PATHS='["tests/root"] ["tests/module"]'
+          must_fail lint "tflint_paths ${paths}" TFLINT_PATHS='["/etc"]'
+          must_fail lint "tflint_paths ${paths}" TFLINT_PATHS='[".."]'
+          must_fail lint "tflint path 'tests/root/main.tf' matches no directory" TFLINT_PATHS='["tests/root/main.tf"]'
+          must_fail lint "tflint path 'tests/none/*' matches no directory" TFLINT_PATHS='["tests/root", "tests/none/*"]'
+          must_output lint 'tflint_paths=["."]'
+          must_output lint 'tflint_paths=[]' TFLINT_PATHS='[]'
+          must_output lint 'tflint_paths=["tests/root"]' TFLINT_PATHS='["tests/root/.", "./tests//root/"]'
+          must_output lint 'tflint_paths=["tests/root","tests/root/modules/label"]' RECURSIVE=false \
+            TFLINT_PATHS='["tests/root", "tests/root/modules/*"]'
+          must_output lint 'tflint_paths=["tests/root"]' TFLINT_PATHS='["tests/root", "tests/root/modules/*"]'
+          must_output lint 'tflint_paths=["."]' TFLINT_PATHS='[".", "tests/module"]'
+          # A directory whose name looks like a glob is taken as it is.
+          mkdir -p 'tests/literal[1]'
+          must_output lint 'tflint_paths=["tests/literal[1]"]' RECURSIVE=false TFLINT_PATHS='["tests/literal[1]"]'
+          rmdir 'tests/literal[1]'
+
+          # terraform-validate.yaml
+          must_fail validate "terraform_version must not be empty" TERRAFORM_VERSION=' '
+          must_fail validate "roots ${paths}" ROOTS='"tests/root"'
+          must_fail validate "roots ${paths}" ROOTS='{"a": "tests/root"}'
+          must_fail validate "roots ${paths}" ROOTS='["tests/root"] ["tests/module"]'
+          must_fail validate "roots ${paths}" ROOTS='[""]'
+          must_fail validate "roots ${paths}" ROOTS='["/"]'
+          must_fail validate "roots ${paths}" ROOTS='["tests/../.."]'
+          must_fail validate "root 'tests/*' is not a directory" ROOTS='["tests/*"]'
+          must_fail validate "root 'tests/none' is not a directory" ROOTS='["tests/none"]'
+          must_fail validate "terraform_versions must be a non-empty JSON list" TERRAFORM_VERSIONS='["1.17.2"'
+          must_fail validate "terraform_versions must be a non-empty JSON list" TERRAFORM_VERSIONS='[]'
+          must_fail validate "terraform_versions must be a non-empty JSON list" TERRAFORM_VERSIONS='[""]'
+          must_fail validate "terraform_versions must be a non-empty JSON list" TERRAFORM_VERSIONS='["1.17.2"] ["1.7.0"]'
+          must_fail validate "validate_env line 2 must be NAME=value" VALIDATE_ENV=$'EXAMPLE_ID=0\nnot a pair'
+          must_fail validate "validate_env line 1 must be NAME=value" VALIDATE_ENV='1EXAMPLE=0'
+          must_fail validate "registry_hostname must be a hostname" REGISTRY_HOSTNAME='https://app.terraform.io'
+          must_fail validate "registry_hostname must be a hostname" REGISTRY_HOSTNAME='tfe.example.com:443'
+          must_fail validate "registry_hostname must be a hostname" REGISTRY_HOSTNAME=''
+          must_output validate 'roots=["tests/root"]' ROOTS='["tests/root/", "./tests/root", ".//tests//root", "tests/./root/."]'
+          must_output validate 'roots=["."]' ROOTS='["./"]'
+          must_output validate 'terraform_versions=["1.17.2"]'
+          must_output validate 'terraform_versions=["1.17.2","1.7.0"]' TERRAFORM_VERSIONS='["1.17.2", "1.7.0"]'
+          must_output validate 'terraform_versions=["1.7.0","1.17.2"]' TERRAFORM_VERSIONS='["1.7.0", "1.17.2", "1.7.0"]'
+          must_output validate 'roots=[]' VALIDATE_ENV=$'EXAMPLE_ID=0\n\nEXAMPLE_FILE=a=b c\r\n'
+          must_output validate 'roots=[]' REGISTRY_HOSTNAME='tfe.example-corp.com'
+
+          # An error about validate_env never shows the line's content, which might hold a value.
+          run_prepare validate VALIDATE_ENV='EXAMPLE do-not-print-this'
+          if grep -q -F "do-not-print-this" <<< "${log}"; then
+            echo "::error::Prepare printed the content of a malformed validate_env line."
+            failed=1
+          else
+            echo "ok: a malformed validate_env line isn't printed"
+          fi
+
+          exit "${failed}"
+
+      - name: The private registry check needs the token only for private sources
+        run: |
+          # The exit codes are what is tested, so a failing command must not end the step (GitHub runs bash -e).
+          set +e -uo pipefail
+          guard="${RUNNER_TEMP}/guard.sh"
+          failed=0
+
+          # Prints a command's output indented under the error it belongs to; nothing if it is empty.
+          indent() {
+            local line
+            [ -n "$1" ] || return 0
+            while IFS= read -r line; do
+              printf '  | %s\n' "${line}"
+            done <<< "$1"
+          }
+
+          commented="${RUNNER_TEMP}/commented"
+          private="${RUNNER_TEMP}/private"
+          enterprise="${RUNNER_TEMP}/enterprise"
+          mkdir -p "${commented}" "${private}" "${enterprise}"
+          printf '# source = "app.terraform.io/example/network/generic"\n' > "${commented}/main.tf"
+          printf 'module "network" {\n  source = "app.terraform.io/example/network/generic"\n}\n' > "${private}/main.tf"
+          printf 'module "network" {\n  source = "tfe.example-corp.com/example/network/generic"\n}\n' \
+            > "${enterprise}/main.tf"
+
+          # check <description> <expected exit code> <directory> <registry hostname> <token> [<text in the output>]
+          check() {
+            local log rc want="${6:-}"
+            log=$(cd "$3" && ROOT="$3" REGISTRY_HOSTNAME="$4" TF_API_TOKEN="$5" \
+              bash --noprofile --norc -e -o pipefail "${guard}" 2>&1)
+            rc=$?
+            if [ "${rc}" -eq "$2" ] && { [ -z "${want}" ] || grep -q -F -- "${want}" <<< "${log}"; }; then
+              echo "ok: $1"
+            else
+              echo "::error::$1: expected exit $2 and output containing '${want}', got exit ${rc}."
+              indent "${log}"
+              failed=1
+            fi
+          }
+
+          check "a commented-out private source passes without a token" 0 "${commented}" app.terraform.io ""
+          check "a private source fails without a token" 1 "${private}" app.terraform.io "" \
+            "uses the private registry app.terraform.io; pass the secret"
+          check "a private source passes with a token" 0 "${private}" app.terraform.io "placeholder"
+          check "another registry host is checked too" 1 "${enterprise}" tfe.example-corp.com "" \
+            "uses the private registry tfe.example-corp.com"
+          check "a source on another host than registry_hostname doesn't count" 0 "${enterprise}" app.terraform.io ""
+          exit "${failed}"
+
+      # A stand-in terraform records what the workflow's init and validate scripts give it. It prints only the
+      # variables asked for, so the raw inputs (TF_API_TOKEN, VALIDATE_ENV) can't satisfy a check by themselves.
+      - name: terraform init gets the token, terraform validate gets validate_env
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/stub"
+          cat > "${RUNNER_TEMP}/stub/terraform" <<'STUB'
+          #!/usr/bin/env bash
+          for name in ${STUB_VARIABLES}; do
+            printf '%s=%s\n' "${name}" "${!name-unset}"
+          done > "${RUNNER_TEMP}/stub-$1"
+          STUB
+          chmod +x "${RUNNER_TEMP}/stub/terraform"
+          export PATH="${RUNNER_TEMP}/stub:${PATH}"
+
+          # expect <file> <line…>: the stand-in wrote each of these lines.
+          expect() {
+            local file=$1 want
+            shift
+            for want in "$@"; do
+              if ! grep -q -F -x -- "${want}" "${file}"; then
+                echo "::error::Expected '${want}' in what terraform got:"
+                sed 's/=.*/=…/' "${file}"
+                exit 1
+              fi
+            done
+          }
+
+          STUB_VARIABLES="TF_TOKEN_app_terraform_io TF_TOKEN_tfe_example__corp_com" TF_API_TOKEN=token-value \
+            REGISTRY_HOSTNAME=tfe.example-corp.com bash --noprofile --norc -e -o pipefail "${RUNNER_TEMP}/init.sh"
+          expect "${RUNNER_TEMP}/stub-init" "TF_TOKEN_tfe_example__corp_com=token-value" "TF_TOKEN_app_terraform_io=unset"
+          echo "ok: terraform init gets TF_API_TOKEN as TF_TOKEN_<hostname>"
+
+          STUB_VARIABLES="TF_TOKEN_app_terraform_io" TF_API_TOKEN='' REGISTRY_HOSTNAME=app.terraform.io \
+            bash --noprofile --norc -e -o pipefail "${RUNNER_TEMP}/init.sh"
+          expect "${RUNNER_TEMP}/stub-init" "TF_TOKEN_app_terraform_io=unset"
+          echo "ok: without TF_API_TOKEN, terraform init gets no token variable"
+
+          STUB_VARIABLES="EXAMPLE_ID EXAMPLE_FILE" VALIDATE_ENV=$'EXAMPLE_ID=0\n\nEXAMPLE_FILE=a=b c\r\n' \
+            bash --noprofile --norc -e -o pipefail "${RUNNER_TEMP}/validate.sh"
+          expect "${RUNNER_TEMP}/stub-validate" "EXAMPLE_ID=0" "EXAMPLE_FILE=a=b c"
+          echo "ok: validate_env reaches terraform validate"
+
+      - name: Set up TFLint
+        uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: ${{ steps.workflow.outputs.tflint_version }}
+          checksums: ${{ steps.workflow.outputs.tflint_checksums }}
+
+      # Without a .tflint.hcl at the repository root, the lint step uses the lint path's own; init must install the
+      # plugins that one names, or the lint step fails with "plugin not found". Runs the workflow's init and lint
+      # scripts in a copy of tests/root as the only lint path, once per mode, each with an empty plugin directory.
+      # The recursive run is also the end-to-end test of tflint --recursive.
+      - name: TFLint installs the plugins of a .tflint.hcl in the lint path
+        env:
+          # https://github.com/terraform-linters/tflint/blob/master/docs/user-guide/plugins.md#avoiding-rate-limiting
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          workspace="${RUNNER_TEMP}/workspace"
+          mkdir -p "${workspace}/terraform"
+          cp -R tests/root/. "${workspace}/terraform/"
+          cp .tflint.hcl "${workspace}/terraform/.tflint.hcl"
+          cd "${workspace}"
+          for recursive in false true; do
+            export GITHUB_WORKSPACE="${workspace}" LINT_PATH=terraform RECURSIVE="${recursive}"
+            export TFLINT_PLUGIN_DIR="${RUNNER_TEMP}/plugins-${recursive}"
+            bash --noprofile --norc -e -o pipefail "${RUNNER_TEMP}/tflint-init.sh"
+            bash --noprofile --norc -e -o pipefail "${RUNNER_TEMP}/tflint.sh"
+            echo "ok: tflint_recursive ${recursive} lints with terraform/.tflint.hcl"
+          done
+
+      - name: terraform validate rejects tests/invalid
+        working-directory: tests/invalid
+        env:
+          TF_IN_AUTOMATION: "true"
+        run: |
+          set -euo pipefail
+          terraform init -backend=false -input=false
+          # Rejected for the undeclared variable, not for some other reason.
+          if output=$(terraform validate -no-color 2>&1); then
+            echo "::error::terraform validate accepted tests/invalid, which refers to an undeclared variable."
+            exit 1
+          fi
+          if ! grep -q -F "Reference to undeclared input variable" <<< "${output}"; then
+            echo "::error::terraform validate rejected tests/invalid, but not for its undeclared variable:"
+            echo "${output}"
+            exit 1
+          fi
+          echo "ok: terraform validate rejected tests/invalid for its undeclared variable"

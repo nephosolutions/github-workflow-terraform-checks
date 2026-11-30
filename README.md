@@ -1,18 +1,232 @@
-# github-actions-template
+# github-workflow-terraform-checks
 
-Template of NephoSolutions' shared GitHub Actions (`github-action-<name>`) and shared workflows
-(`github-workflow-<name>`). Every such repository is generated from it, and it is the **canonical source of the
-lifecycle copies**: the files every repository needs to be reviewed, checked and released, copied rather than called.
-Other templates (`terraform-module-template`, an application template) copy them from here and keep each file's SPDX
-copyright and license header. A change to a copy is made here first and then carried into the copies, one pull request
-per repository.
+NephoSolutions' shared static Terraform checks, as two reusable workflows that repositories with root modules and
+Terraform module repositories call from their pull request workflows. Neither plans nor applies anything.
 
-**This template never releases.** Its release job skips itself on any template repository, so it doesn't hand a
-`CHANGELOG.md` or a manifest version to the repositories generated from it.
+| Workflow | Runs | Check to require |
+|----------|------|------------------|
+| `terraform-lint.yaml` | `terraform fmt` and TFLint. Runs on any Terraform code; no secret, no `terraform init`, no provider knowledge. | `<calling job name> / Terraform Lint` |
+| `terraform-validate.yaml` | `terraform init` (without backend), `terraform validate` and `terraform test` per root module, optionally with several Terraform versions. | `<calling job name> / Terraform Validate` |
 
-<!-- In a generated repository: replace the heading with the repository's name and the two paragraphs above with one
-or two sentences on what the action or shared workflow does and who calls it. Placeholders below: NAME is the
-repository's name, WORKFLOW the shipped workflow's file name without .yaml, JOB its job id. -->
+Call both, or only the one you need.
+
+## Usage
+
+Pin the commit SHA of a release, with its version as a comment. A tag can be moved and a branch moves on its own; a
+SHA runs exactly the code that was reviewed and released. Take the SHA of a `vX.Y.Z` tag from the releases, not a
+commit in between:
+
+```sh
+git ls-remote https://github.com/nephosolutions/github-workflow-terraform-checks.git refs/tags/v1.0.0
+```
+
+A called workflow gets at most the permissions its caller grants. Grant them on the calling job and keep
+`permissions: {}` at the top of the calling workflow. GitHub reports a called workflow's checks as `<calling job name>
+/ <called job name>`. Run the calling workflow on every pull request without a `paths` filter; a required check that
+doesn't run blocks the pull request.
+
+### Root modules
+
+The default: one root in `terraform/`, local modules in `terraform/modules/`. A repository with several roots lists
+them in `roots`.
+
+```yaml
+name: Terraform
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions: {}
+
+jobs:
+  lint:
+    name: Lint
+    uses: nephosolutions/github-workflow-terraform-checks/.github/workflows/terraform-lint.yaml@<sha> # v1.0.0
+    permissions:
+      contents: read
+    with:
+      terraform_version: 1.17.2
+
+  validate:
+    name: Validate
+    uses: nephosolutions/github-workflow-terraform-checks/.github/workflows/terraform-validate.yaml@<sha> # v1.0.0
+    permissions:
+      contents: read
+    with:
+      terraform_version: 1.17.2
+      # roots: '["terraform/root-a", "terraform/root-b"]'
+    secrets:
+      # An API token for the private module registry (registry_hostname, app.terraform.io by default). Pass it by
+      # name, never `secrets: inherit`. Runs that a dependency update bot triggers may only see that bot's own
+      # secrets: store a registry-only token there under the same name.
+      TF_API_TOKEN: ${{ secrets.TF_API_TOKEN }}
+```
+
+Required checks: `Lint / Terraform Lint` and `Validate / Terraform Validate`. A root that uses the private registry
+(`source = "app.terraform.io/…"`) fails without `TF_API_TOKEN`; a repository that uses only the public registry can
+leave the secret out. The early check for the token is best-effort (see [What they check](#what-they-check)): a
+private source it misses fails at `terraform init` instead, with the registry's authentication error. Another private
+registry host, such as your own Terraform Enterprise, goes into `registry_hostname`.
+
+### A module repository
+
+One module at the repository root, with `examples/` and `tests/` inside. List the root and each example in `roots`:
+an example is a root module that calls the module, so validating it catches a change to the module that breaks its
+callers, such as a renamed variable. `terraform_versions` validates and tests the module and its examples with each
+version, for example the current one and the oldest one it supports. Callers' workspaces often run older versions than
+CI, and an expression can pass on one version and fail on another: Terraform 1.7.0 evaluates both sides of `||` and
+`&&`, so a validation like `var.x == null || contains(…, var.x)` fails there.
+
+```yaml
+jobs:
+  lint:
+    name: Lint
+    uses: nephosolutions/github-workflow-terraform-checks/.github/workflows/terraform-lint.yaml@<sha> # v1.0.0
+    permissions:
+      contents: read
+    with:
+      terraform_version: 1.17.2
+
+  validate:
+    name: Validate
+    uses: nephosolutions/github-workflow-terraform-checks/.github/workflows/terraform-validate.yaml@<sha> # v1.0.0
+    permissions:
+      contents: read
+    with:
+      roots: '[".", "examples/basic"]'
+      # validate and test run once per terraform_versions entry.
+      terraform_version: 1.17.2
+      terraform_versions: '["1.17.2", "1.7.0"]'
+```
+
+Required checks: `Lint / Terraform Lint` and `Validate / Terraform Validate`. The lint workflow's defaults lint the
+whole repository, module, `modules/` and `examples/` included. A public repository can call these workflows because
+this repository is public too.
+
+### Keeping the pin current
+
+Dependabot's `github-actions` ecosystem proposes the next release's SHA and rewrites the version comment. Exclude
+`nephosolutions/*` from the cooldown, so our own releases arrive without waiting (see this repository's
+`.github/dependabot.yml`).
+
+## What they check
+
+### `terraform-lint.yaml`
+
+| Job | What it does |
+|-----|--------------|
+| **Prepare** | Checks and expands the inputs: `terraform_version` must not be empty, `tflint_paths` must be one JSON list of relative paths in the repository (no leading `/`, no `..`), and each entry must match at least one directory. Paths are normalised (`./terraform/` and `terraform/./` are `terraform`), and with `tflint_recursive` a path below another one is dropped. A mistake fails here rather than linting nothing. |
+| **Terraform fmt** | `terraform fmt -check -diff -recursive` over the whole repository, with `terraform_version`. |
+| **TFLint `<path>`** | Per tflint path, in that path: `tflint --init` and `tflint` with the repository's `.tflint.hcl` if there is one, otherwise with the path's own; `--recursive` with `tflint_recursive`. The plugins are cached by the hash of every `.tflint.hcl`. |
+| **Terraform Lint** | The check to require: fails unless every job above succeeded or was skipped because it had nothing to do. |
+
+TFLint's rulesets and their versions stay in each caller's `.tflint.hcl`; this workflow pins only TFLint itself. The
+lint workflow runs no `terraform init`, so TFLint evaluates local module calls only, its default
+(`call_module_type = "local"`). A `.tflint.hcl` with `call_module_type = "all"` or `"module"` fails on calls to
+registry modules, which aren't installed there.
+
+### `terraform-validate.yaml`
+
+| Job | What it does |
+|-----|--------------|
+| **Prepare** | Checks and expands the inputs: `terraform_version` must not be empty, `registry_hostname` must be a hostname, `validate_env` must be `NAME=value` lines, `roots` must be one JSON list of relative paths in the repository and every root a directory, `terraform_versions` one non-empty JSON list. Roots are normalised and repeated versions dropped. |
+| **Validate `<root>`** | Per root, and per Terraform version with `terraform_versions` (then named `Validate <root> (Terraform <version>)`): fails without `TF_API_TOKEN` if the root uses the private registry (best-effort, see below), then `terraform init -backend=false`, `terraform validate` (with `validate_env`) and, if the root has `*.tftest.hcl` or `*.tftest.json` files in it or in `tests/`, `terraform test`. |
+| **Terraform Validate** | The check to require: fails unless every job above succeeded or was skipped because it had nothing to do. |
+
+`TF_API_TOKEN` reaches only the token check and `terraform init`, which installs the modules; validate, test and the
+actions don't get it. `terraform init` reads a registry's token from `TF_TOKEN_<hostname>`, with dots written as `_`
+and hyphens as `__`, so the workflow sets `TF_TOKEN_app_terraform_io` by default, or the variable for your
+`registry_hostname`.
+
+The token check is best-effort: it looks for `source = "<registry_hostname>/…"` lines in the `.tf` files of the root
+and of every directory below it, local modules there included; for root `.` that is the whole repository, so a private
+source in a directory that isn't a root can ask for the token too. A private source it doesn't see (in a `.tf.json`
+file, a one-line `module` block, a local module outside the root or a `module` block in a `*.tftest.hcl` file) still
+fails without the token, at `terraform init` or `terraform test`, with the registry's authentication error instead of
+the check's message.
+
+The workflow knows nothing about any provider. If your provider configuration needs values during validation that
+only the platform running your plans sets, pass placeholders in `validate_env`, one `NAME=value` per line. For example,
+the GitHub provider with an empty `app_auth {}` block, configured through environment variables, needs:
+
+```yaml
+    with:
+      validate_env: |
+        GITHUB_APP_ID=0
+        GITHUB_APP_INSTALLATION_ID=0
+        GITHUB_APP_PEM_FILE=placeholder
+```
+
+They reach `terraform validate` only. `terraform test` doesn't get them, because a provider that reads them there
+would act on placeholders. Never put secrets in `validate_env`: workflow inputs aren't masked in the logs.
+
+Nothing is retried in either workflow: when a download fails because a service is down (e.g. a 504 from github.com),
+re-run the failed jobs once the service is back.
+
+## Interface
+
+What callers depend on. Changing any of it incompatibly (a renamed job, a removed or renamed input or output, a new
+required input or secret, more permissions) is a major release.
+
+| Item | `terraform-lint.yaml` | `terraform-validate.yaml` |
+|------|-----------------------|---------------------------|
+| Inputs | `terraform_version` (required): the version `terraform fmt` runs with, e.g. `1.17.2`.<br>`tflint_paths` (default `'["."]'`): JSON list of directories to lint; an entry that isn't an existing directory is expanded as a bash glob (with `**`), and each entry must match at least one directory. `'[]'` lints nothing.<br>`tflint_recursive` (boolean, default `true`): lint each path with `tflint --recursive`; `false` lints each path on its own.<br>`tflint_version` (default `v0.66.0`) and `tflint_checksums` (default: the SHA-256 of that version's `tflint_linux_amd64.zip`): the TFLint version and the checksums its download must match. Change both together, from the release's `checksums.txt`; an empty `tflint_checksums` skips the verification. | `terraform_version` (required): the Terraform version the workspaces run, e.g. `1.17.2`; validate and test use it unless `terraform_versions` is set.<br>`roots` (default `'["terraform"]'`): JSON list of the root modules to init, validate and test; relative directories in the repository, no discovery or globs, may be empty. A module repository passes the root and each example.<br>`terraform_versions` (default `""`): JSON list of Terraform versions to validate and test each root with. Empty: `terraform_version` only.<br>`validate_env` (default `""`): environment variables for `terraform validate` only, as `NAME=value` lines; non-secret placeholders. Not passed to `terraform test`.<br>`registry_hostname` (default `app.terraform.io`): the private module registry `TF_API_TOKEN` is for. |
+| Secrets | none | `TF_API_TOKEN` (optional): API token for the private module registry at `registry_hostname`, given to the token check and to `terraform init` as `TF_TOKEN_<hostname>`. |
+| Outputs | none | none |
+| Permissions the caller must grant | `contents: read` | `contents: read` |
+| Job to require | `result`, named `Terraform Lint` | `result`, named `Terraform Validate` |
+| Runner | `ubuntu-26.04` | `ubuntu-26.04` |
+
+The other jobs' names may change in a minor release.
+
+## Migrating
+
+### From one reusable workflow that ran all of these checks
+
+A calling job that passes `roots`, `tflint_paths`, `terraform_version` and `TF_API_TOKEN` to a single reusable
+workflow becomes two calling jobs, as in [Usage](#usage):
+
+- **`terraform-validate.yaml`** takes `roots`, `terraform_version` and `TF_API_TOKEN` as before.
+- **`terraform-lint.yaml`** takes `terraform_version`. Its default lints the whole repository recursively; to keep
+  linting only your roots and local modules, pass them in `tflint_paths` with `tflint_recursive: false`, e.g.
+  `'["terraform", "terraform/modules/*"]'`.
+- **Required checks:** the single `<job> / Terraform Checks` becomes `<lint job> / Terraform Lint` and `<validate job>
+  / Terraform Validate`. Change them in the repository's ruleset or branch protection in the same step, or the pull
+  request waits for a check that no longer runs.
+- **Provider placeholders:** these workflows set none. If your previous workflow set environment variables for
+  `terraform validate` (such as the GitHub provider's `GITHUB_APP_*` above) and your roots need them, pass them in
+  `validate_env`; otherwise `terraform validate` fails on the missing provider arguments.
+
+The jobs run on `ubuntu-26.04`, and TFLint is the pinned `tflint_version`, verified by its checksum: a finding that a
+newer TFLint adds appears when a release of this workflow updates the pin.
+
+### From checks defined in the calling workflow
+
+Repositories that define the jobs themselves (for example `fmt`, `validate`, `tflint` and a result job named
+`Terraform Checks`) replace them with the two calling jobs, as in [Usage](#usage), and change their required checks in
+the same step.
+
+## Tests
+
+`.github/workflows/test.yaml` tests both workflows from the pull request under review, on the fixtures in `tests/`,
+which use only the public registry. Every job is meant to succeed; none fails by design.
+
+| Check | What it tests |
+|-------|---------------|
+| `Lint / Terraform Lint` | Calls `terraform-lint.yaml` (`uses: ./.github/workflows/terraform-lint.yaml`) on the fixtures, tflint paths given as a glob, each path on its own. |
+| `Roots / Terraform Validate` | Calls `terraform-validate.yaml` in roots mode on `tests/root`: a provider from the public registry, a local module, a `terraform test`, a `cloud` block that `init -backend=false` skips. |
+| `Module / Terraform Validate` | Calls it in module mode on `tests/module` and its example as roots, with two Terraform versions. |
+| `Failure cases` | What must fail, without failing a job: it reads both workflows' scripts from their files and runs them. Malformed inputs must exit with their error and valid inputs expand as documented; the token check must ask for the token, with its message, only for a real private module source on `registry_hostname`; a stand-in `terraform` checks that `terraform init` gets the token as `TF_TOKEN_<hostname>` and `terraform validate` gets `validate_env`. It runs the TFLint init and lint scripts, recursive and not, on a lint path that has its own `.tflint.hcl` and none at the root, and checks that `terraform validate` rejects `tests/invalid` for its undeclared variable. |
+
+A job that calls a reusable workflow can't use `continue-on-error`, so the failure cases don't call the workflows: they
+run their scripts, read from the workflow files, which take their inputs from `env` for that reason. A change to those
+scripts is therefore what gets tested.
+
+`tests/invalid` stays formatted: `terraform fmt -recursive` of the Lint job covers it. The fixtures also pass this
+repository's lint checks, which don't read `.tf` files. `.tflint.hcl` at the root configures TFLint for the fixtures
+only.
 
 ## Lifecycle copies
 
@@ -29,62 +243,11 @@ repository's name, WORKFLOW the shipped workflow's file name without .yaml, JOB 
 | `release-please-config.json`, `.release-please-manifest.json` | One package at the root, tags `vX.Y.Z` from 1.0.0, one `CHANGELOG.md`. |
 | `REUSE.toml`, `LICENSES/Apache-2.0.txt` | Copyright and license of the files without an SPDX header (this README, the pull request template, the two JSON files, the `CHANGELOG.md` release-please creates), and the license text where [REUSE](https://reuse.software) looks for it. `LICENSE` holds the same text for GitHub. |
 
-`Pull Request Check`, `actionlint` and `YAML Lint` are the required checks on `main`, set by
-[github-organization](https://github.com/nephosolutions/github-organization) on this template and every repository
-generated from it. They are the job names, so rename a job there first.
-
-## After generating this repository
-
-Work through this once, then delete this section.
-
-1. **Manifest:** the repository exists because of its entry in github-organization's `manifests/github-actions.yaml`
-   (under `actions:` or `workflows:`), which also sets its rulesets, required checks and `release` environment.
-   Change those settings there, never by hand.
-2. **Release App:** set up what [Release App](#release-app) lists. NephoSolutions maintainers follow the runbook
-   [docs/github-actions.md](https://github.com/nephosolutions/github-organization/blob/main/docs/github-actions.md)
-   in github-organization: the App's IDs go into the manifest entry (`release_app`), its private key into the
-   `release` environment's secret `RELEASE_PLEASE_PRIVATE_KEY`.
-3. **Until the App is wired, the release job fails on every push to `main`** with an error that links
-   [Release App](#release-app). That's expected. Once it is, the next push to `main` (or a `workflow_dispatch` on
-   `main`) opens the release pull request.
-4. **Action repositories** add `"exclude-paths": [".github"]` to the package in `release-please-config.json`, so a
-   change to their own CI cuts no release. Workflow repositories don't: their shipped workflow lives in
-   `.github/workflows/`, and excluding it would swallow its releases.
-5. **Add what the repository ships:**
-   - an action: `action.yml` at the repository root, so callers reference it as `nephosolutions/NAME@<sha>`;
-   - a shared workflow: `.github/workflows/WORKFLOW.yaml` with `on: workflow_call`, next to the lifecycle workflows.
-
-   Test it from the repository's own CI on pull requests, so every pull request tests the code under review:
-   - An action can run itself with `uses: ./` in its own required job, for example a lint action in its lint job
-     in place of the pinned release. The trade-off: the pull request then also changes the check that judges it; the
-     code owner's review of the last push guards that.
-   - A shared workflow runs itself as a job with `uses: ./.github/workflows/WORKFLOW.yaml`.
-   - Test that an action fails when it should, in one job: run it on the clean input, which must pass; then add a
-     broken input, run it again with an `id` and `continue-on-error: true`, and check that
-     `steps.<id>.outcome == 'failure'`. A single run that is expected to fail is also satisfied by a broken install;
-     the passing first run rules that out.
-
-   A test job becomes a required check through the manifest entry's `required_checks` in github-organization.
-
-   Add a Dependabot entry in `.github/dependabot.yml` for every other ecosystem the shipped code uses (for example
-   `pip` for a hashed `requirements.txt` next to `action.yml`), with the same schedule, group and `deps` prefix and a
-   7-day cooldown, so its versions are kept current and reach callers as a patch release. Keep the `nephosolutions/*`
-   exception from the cooldown only where our own packages can appear; none is on PyPI, for example. After a
-   Dependabot bump, a pin in a hashed `requirements.txt` carries the hashes of every file of its version (all wheels
-   and the source distribution), so the hashes don't pin the platform: the action checks the runner itself.
-6. **License:** the repository is Apache-2.0 like this template. Keep the SPDX headers
-   (`SPDX-FileCopyrightText`, `SPDX-License-Identifier`) on the copied files, and `REUSE.toml`, which covers the
-   files without one, as the [REUSE specification](https://reuse.software) describes. A repository that isn't meant
-   to be open source deletes or replaces `LICENSE`, `LICENSES/` and `REUSE.toml`'s license entries.
-
-   Files the repository adds itself (`action.yml`, the shipped workflow, a `requirements.txt`, test fixtures) start
-   with the same two lines, `# SPDX-FileCopyrightText: <year> NephoSolutions srl` and
-   `# SPDX-License-Identifier: Apache-2.0` (`requirements.txt` takes `#` comments too). Files that can't carry a
-   comment go into `REUSE.toml`'s `path` list.
-7. **Keep `.github/actionlint.yaml`** while jobs run on `ubuntu-26.04`: actionlint 1.7.12 reports the label as
-   unknown without it, which fails the required `actionlint` check.
-8. Replace the placeholders in this README, delete the usage section that doesn't fit, and fill in
-   [Interface](#interface).
+They are copied from [github-actions-template](https://github.com/nephosolutions/github-actions-template), the
+canonical source: a change to one is made there first and then carried into the copies. `Pull Request Check`,
+`actionlint` and `YAML Lint` are the required checks on `main`, set in the organization's repository settings (managed
+as code) on every repository generated from the template, together with this repository's test checks. They are the
+job names, so rename a job there first.
 
 ## Release App
 
@@ -120,67 +283,7 @@ What the job needs:
 
 Until all of this is set up, the job fails on every push to `main` with a pointer to this section.
 
-NephoSolutions maintainers: the setup procedure (App naming, the manifest entry that sets variable, environment and
-ruleset through Terraform, key rotation) is the runbook
-[docs/github-actions.md](https://github.com/nephosolutions/github-organization/blob/main/docs/github-actions.md) in
-github-organization.
-
-## Usage
-
-Pin the commit SHA of a release, with its version as a comment. A tag can be moved and a branch moves on its own; a
-SHA runs exactly the code that was reviewed and released. Take the SHA of a `vX.Y.Z` tag from the releases, not a
-commit in between:
-
-```sh
-git ls-remote https://github.com/nephosolutions/NAME.git refs/tags/v1.0.0
-```
-
-### Action
-
-```yaml
-steps:
-  - uses: nephosolutions/NAME@<sha> # v1.0.0
-    with:
-      # …
-```
-
-### Shared workflow
-
-```yaml
-jobs:
-  JOB:
-    uses: nephosolutions/NAME/.github/workflows/WORKFLOW.yaml@<sha> # v1.0.0
-    permissions:
-      # what the Interface section lists
-    with:
-      # …
-    secrets:
-      # each one by name; never `secrets: inherit`
-```
-
-A called workflow gets at most the permissions its caller grants. Grant them on the calling job and keep
-`permissions: {}` at the top of the calling workflow. GitHub reports its checks as `<calling job name> / <called job
-name>`.
-
-### Keeping the pin current
-
-Dependabot's `github-actions` ecosystem proposes the next release's SHA and rewrites the version comment. Exclude
-`nephosolutions/*` from the cooldown, so our own releases arrive without waiting (see this repository's
-`.github/dependabot.yml`).
-
-## Interface
-
-What callers depend on. Changing any of it incompatibly (a renamed job, a removed or renamed input or output, a new
-required input or secret, more permissions) is a major release.
-
-| Item | Value |
-|------|-------|
-| Inputs | |
-| Secrets | |
-| Outputs | |
-| Permissions the caller must grant | |
-| Job (shared workflow) | `JOB` (id and name) |
-| Runner | `ubuntu-26.04` |
+Maintainers in the nephosolutions organization follow its internal runbook for this setup.
 
 ## Versions
 
@@ -196,13 +299,17 @@ commit message release-please reads; the Pull Request Check makes sure it's a Co
 | `feat!:`, `fix!:` or a `BREAKING CHANGE:` footer | major | an incompatible change of the [Interface](#interface) |
 | `ci:`, `docs:`, `chore:`, `refactor:`, `style:`, `test:`, `build:` | none | the rest; not listed in the changelog |
 
-**Dependabot `deps` bumps of the repository's own CI:** an action repository excludes `.github` from its releases, so
-they cut none. A workflow repository ships from `.github/workflows/` and accepts the occasional patch release that
-changes nothing for callers.
+**TFLint updates are made by hand:** the dependency update bot updates the action pins, not the `tflint_version`
+default. Update `tflint_version` and `tflint_checksums` together, from the release's `checksums.txt`, as a `deps:`
+pull request (a patch release).
+
+**Dependabot `deps` bumps of the repository's own CI:** a workflow repository ships from `.github/workflows/`, next to
+its CI, and accepts the occasional patch release that changes nothing for callers.
 
 **No release loops:** a shared workflow never calls another shared workflow, neither in what it ships nor in its CI,
 and actions don't use each other in a cycle. Otherwise a release of one would be proposed to the other, whose release
 would be proposed back, and so on. A shared workflow may use actions; their releases reach its callers as a patch.
+The self-test calls this repository's own workflow (`./`), which is no loop.
 
 ### Reviewing a Dependabot pull request
 
@@ -220,8 +327,17 @@ workflow that receives a secret or `id-token: write`.
 - Pin every action to a full commit SHA with its version as a comment, and run jobs on a fixed runner image
   (`ubuntu-26.04`), not `ubuntu-latest`.
 - Give every workflow `permissions: {}` at the top, and each job only what it needs.
+- Pass values into `run:` scripts through `env:`, never as `${{ }}` expressions inside the script.
+- No job fails as its intended result: a negative test asserts the expected failure inside a job that itself
+  succeeds (a step with `continue-on-error: true` and a check of its `outcome`), so every check on a pull request is
+  green when the change is right.
 - Never `pull_request_target`, and never `workflow_run` with secrets: both run with the base repository's secrets on
   code a pull request can influence.
 - Run `actionlint` and `yamllint .` before pushing, the same as CI: errors fail, warnings (line length) only show.
   `.yamllint` exempts `.github/workflows/` from `line-length`: pinned `uses:` lines don't fit 120 characters, and
   actionlint checks those files.
+- Keep `.github/actionlint.yaml` while jobs run on `ubuntu-26.04`: actionlint 1.7.12 reports the label as unknown
+  without it, which fails the required `actionlint` check.
+- Files the repository adds start with `# SPDX-FileCopyrightText: <year> NephoSolutions srl` and
+  `# SPDX-License-Identifier: Apache-2.0` (Terraform files and `.tflint.hcl` take `#` comments too). Files that can't
+  carry a comment go into `REUSE.toml`'s `path` list.
